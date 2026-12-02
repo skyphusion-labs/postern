@@ -13,6 +13,8 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- **Security (deps).** `inbound` forces `ws` to `^8.23.0` with an npm override (GHSA-37g9-w4hg-h9qr; miniflare pins 8.21.0). `mcp` moves `cross-spawn` to 7.1.2 (GHSA-ghv9-86vm-4v8m). Both were dev-toolchain only (#984).
+
 ## v1.18.0
 
 MINOR (2026-11-13). Semantic search misses could not tell a message the index had not processed
