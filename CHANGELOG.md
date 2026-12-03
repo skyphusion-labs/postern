@@ -13,6 +13,7 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- **A sender reads their own imported Sent copy whatever shape From has (postern#996).** The owner check and the Sent and inbox lenses compared the whole From header with the sender's address, so `Alice <alice@example.com>` gave 404 on get and was missing from the Sent list. They now compare the parsed address, case-insensitively. A different address is still out of reach.
 - **Restore drill and backup coverage (#987).** The documented D1 export named 10 of the 20 tables; it is now generated from `inbound/scripts/backup-tables.mjs` and a CI test fails when `schema.sql` gains an unclassified table. The restore steps clear the seeded `principals` rows, restore the AUTOINCREMENT high-water marks (a `--table` export does not carry `sqlite_sequence`; measured: a restore reused a deleted message's IMAP UID) and require a UIDVALIDITY bump. `inbound/scripts/restore-drill.mjs` proves a restore on throwaway `drill` resources. `inbound/scripts/restore-load.mjs` rewrites export rows over D1's 100 KB statement limit into chunked statements (a real export has them, and loading it directly failed with SQLITE_TOOBIG on the live drill). OPERATIONS.md gains what a restore revives (revoked credentials, old passwords), fresh-install vs upgraded agent read access, and the shared human login.
 
 ## v1.19.0
