@@ -52,13 +52,9 @@ on:
       - 'v*'
   workflow_dispatch: {}
 
-# Least privilege: read the repo, write GHCR packages. Nothing else.
+# Least privilege: the workflow reads the repo; the build job alone adds packages, id-token and attestations.
 permissions:
   contents: read
-  packages: write
-  # #1012: build provenance (OIDC to sign, attestations to store).
-  id-token: write
-  attestations: write
 
 # A newer push to the same ref supersedes an in-flight build.
 concurrency:
@@ -108,6 +104,13 @@ jobs:
   build:
     needs: gate
     runs-on: ubuntu-latest
+    # Only this job pushes and signs. id-token and attestations are NOT granted to preflight or
+    # gate, which run dependency installs and tests (#1012, ernst review).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,7 +161,8 @@ jobs:
 
       # #1012: provenance for the pushed digest, so a consumer that pins by digest can
       # check the digest was built by this workflow from a given commit:
-      #   gh attestation verify oci://${{ env.IMAGE }}@sha256:<digest> --repo skyphusion-labs/postern
+      #   gh attestation verify oci://${{ env.IMAGE }}@sha256:<digest> --repo skyphusion-labs/postern \
+      #     --signer-workflow skyphusion-labs/postern/.github/workflows/imap-image.yml --source-ref refs/tags/vX.Y.Z
       # Same condition as the push. The attestation is stored in the registry beside the image.
       - name: Attest build provenance
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
