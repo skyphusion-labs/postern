@@ -110,12 +110,14 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   username, which is free text. It never pairs the user's token with a door-held
   service token, so `POSTERN_API_TOKEN_IMAP` and `POSTERN_API_TOKEN_DELETE` are
   **refused at startup** in `token` and `fixed` mode (they stay valid in `native`,
-  `ldap` and `system`). Drafts, APPEND, flags, move and EXPUNGE go out on the user's own
+  `ldap` and `system`). Drafts, APPEND, flags and move go out on the user's own
   token and the Worker decides: a token that lacks the scope for one gets that
-  command refused. A token with no bound identity (a static estate token) asserts no
+  command refused. Hard delete (EXPUNGE) is not offered in these modes. A token with no bound identity (a static estate token) asserts no
   identity, so Drafts and APPEND refuse for it, unless the operator sets
   `POSTERN_IMAP_TOKEN_IDENTITY` to the one address that door acts for. Role queues are
-  not served in these modes (the membership read needs the `imap`-scoped token). To
+  not served in these modes (the door does not fetch the role map at all). In
+  `per_account` view a token with no bound identity gets no viewer, so LIST and SELECT
+  answer as they do for an underivable viewer; the username is never used. To
   keep Drafts, APPEND, EXPUNGE and role queues for ordinary users, use `native` mode.
 - **`fixed` mode** is the convenience path for a one-person self-host: put the API
   token in the proxy env, pick a normal password. Comparisons are constant-time.

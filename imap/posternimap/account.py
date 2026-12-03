@@ -382,7 +382,10 @@ class PosternAccount:
         self._user_token_mode = cfg.auth_mode in USER_TOKEN_MODES
         self._identity = identity
         self._per_account = cfg.viewer_mode == "per_account"
-        if self._per_account and self._user_token_mode and identity:
+        if self._per_account and self._user_token_mode:
+            # The Worker's answer for the presented token, or NONE: a token with no bound
+            # identity gets no viewer, so LIST and SELECT answer as they do for an
+            # underivable viewer. The IMAP username is free text and never a viewer here.
             self._viewer: Optional[str] = identity
         else:
             self._viewer = (
@@ -439,7 +442,7 @@ class PosternAccount:
 
     def _delete_client(self) -> Optional[PosternClient]:
         if self._user_token_mode:
-            return None  # EXPUNGE goes out on the user's own token, decided by the Worker
+            return None  # hard delete (EXPUNGE) is not offered in token and fixed mode
         delete_token = self._cfg.service_delete_token
         if not delete_token:
             return None
@@ -521,6 +524,11 @@ class PosternAccount:
         mid-session. A fetch that fails yields no role folders and says so loudly: the
         fail-closed answer, unchanged from when the map was parsed at startup.
         """
+        if self._role_folders_cache is None and self._user_token_mode:
+            # Role queues are not served in token and fixed mode: the membership read needs
+            # the imap-scoped service token, and a process-wide cache filled with one
+            # session's token must never serve another session. No fetch, no folders.
+            self._role_folders_cache = {}
         if self._role_folders_cache is None:
             self._role_folders_cache = role_folders_for(
                 self._viewer if self._per_account else None,
