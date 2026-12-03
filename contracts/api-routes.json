@@ -127,7 +127,7 @@
       "match": "exact",
       "scope": "send",
       "auth": "bearer",
-      "note": "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected"
+      "note": "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected; idempotencyKey (#986) makes a retry reconcile to ONE send record, 409 on a pending, unknown or changed request, never a second dispatch"
     },
     {
       "id": "send-alias",
@@ -146,6 +146,17 @@
       "scope": "send",
       "auth": "bearer",
       "note": "mode reply|replyAll derives the original recipients server-side (#363)"
+    },
+    {
+      "id": "send-record",
+      "method": "GET",
+      "path": "/api/sends",
+      "match": "prefix",
+      "scope": "send",
+      "auth": "bearer",
+      "requireSeparator": true,
+      "template": "/api/sends/{sendId}",
+      "note": "#986: one durable send record (pending|accepted|failed|unknown), by the sendId a send, reply or draft send answered with. Owner-only: another credential's id, an unknown id and a malformed one are the SAME 404. No list. Holds no address, subject or body"
     },
     {
       "id": "messages-seen",
