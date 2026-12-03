@@ -252,7 +252,9 @@ curl -sS -X POST https://postern.<account>.workers.dev/api/admin/smtp-credential
   -H "Authorization: Bearer $POSTERN_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice@your-domain"}'
-# -> { "ok": true, "username": "...", "from": "...", "secret": "<give this to the user once>" }
+# -> { "ok": true, "username": "...", "from": "...", "disabled": false, "secret": "<give this to the user once>" }
+# Re-running it rotates the secret only: the stored From and the disabled flag are kept.
+# To enable or disable an account: PATCH /api/admin/users/{username} with {"disabled": true|false}.
 ```
 
 The submission listeners need `CAP_NET_BIND_SERVICE` to bind privileged ports
