@@ -146,6 +146,20 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   `token` mode the proxy holds no secret; in these modes it holds a service token.
   See the operator deploy runbook (maintained out-of-tree) for exactly what
   secret is held in each mode, by function, and where it is stored.
+- **`native` with `POSTERN_API_TOKEN_DOOR` (#1008)** is the same password login webmail
+  uses. The door holds ONE secret, the `door` slot, and exchanges the user's
+  (username, password, client address) at the Worker's `POST /api/door/login` for a
+  short-lived **door credential** (30 minutes idle, 24 hours absolute). From then on it acts
+  with that credential and nothing else: no `POSTERN_API_TOKEN`, `POSTERN_API_TOKEN_IMAP`,
+  `POSTERN_API_TOKEN_DELETE` or `POSTERN_TRANSPORT_TOKEN` (set beside the slot, the door
+  **refuses to start**). The Worker throttles, verifies and says who the user is; the IMAP
+  username is a label only. Drafts and APPEND use the bound routes (`/api/drafts`,
+  `/api/import`) and assert no identity; role queues come from the credential's own
+  `/api/whoami`. When the Worker answers 401 for the credential (password change, disable,
+  delete, From change, revoke, expiry) the connection gets `* BYE` and closes. On close the
+  door revokes the credential. A user with more than 20 open connections sees the oldest
+  drop and reconnect. Without the slot, `native` is unchanged. **Upgrade:** to adopt it,
+  set `POSTERN_API_TOKEN_DOOR` and unset the four secrets above in one change.
 
 `native` is stdlib-only (urllib). `ldap` needs the pure-Python `ldap3`
 (`pip install -e '.[ldap]'`) and `system` needs `python-pam`
@@ -173,7 +187,8 @@ All config is environment-driven (no flags), so it drops into a systemd
 | `POSTERN_API_TOKEN_IMAP` | in `native` / `ldap` / `system` `per_account` with role queues (refused at startup in `token` / `fixed` mode); and for `\Seen` / flags / soft-move (#685, #686) | -- | `imap`-scoped service token (#352) for durable Drafts / APPEND import, the role-membership read (#438), AND the `organize` routes (#685: seen / flags / move). The door PRESENTS this token on those three routes rather than its primary read token (#686). Own worker slot. Unset: NO role queue is served, and the organize writes refuse in `native` / `ldap` / `system` (where the primary token is the door-held read-scoped service token) but fall back to the primary token in `token` / `fixed` (where it is the end user's own credential, which may carry `organize` itself) |
 | `POSTERN_IMAP_TOKEN_IDENTITY` | no | -- | `token` / `fixed` only: the one mail address the door acts for when the presented token has no bound identity (a static estate token). Never derived from the IMAP username. Unset: such a token asserts no identity and Drafts / APPEND refuse |
 | `POSTERN_IMAP_USERNAME` | in `fixed` | -- | the login username in `fixed` mode |
-| `POSTERN_TRANSPORT_TOKEN` | in `native` | -- | transport-seam bearer for `POST /api/smtp-auth` (mirrors the relay) |
+| `POSTERN_API_TOKEN_DOOR` | no | -- | the `door` slot (#1008). `native` only; replaces `POSTERN_API_TOKEN`, `_IMAP`, `_DELETE` and the transport token, which are refused beside it |
+| `POSTERN_TRANSPORT_TOKEN` | in `native` without the door slot | -- | transport-seam bearer for `POST /api/smtp-auth` (mirrors the relay) |
 | `POSTERN_SMTP_AUTH_URL` | no | `${POSTERN_API_URL}/api/smtp-auth` | the `native` auth endpoint |
 | `LDAP_URL` | in `ldap` | -- | `ldaps://host:636` (preferred) or `ldap://host:389` |
 | `LDAP_STARTTLS` | no | `false` | upgrade an `ldap://` connection before binding |

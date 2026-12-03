@@ -44,7 +44,7 @@ import hashlib
 import hmac
 import json
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .client import PosternAuthError, PosternClient, PosternError, _HttpTransport
@@ -58,11 +58,19 @@ Authenticator = Callable[[str, str], bool]
 
 
 @dataclass(frozen=True)
+class DoorLogin:
+    """A successful POST /api/door/login: the address and the credential the Worker minted."""
+
+    identity: str
+    credential: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Identity:
     """The result of a successful login: who, and the API token to act with."""
 
     username: str
-    token: str
+    token: str = field(repr=False)
     # The address the Worker binds the presented token to (token / fixed modes), or the
     # operator-set POSTERN_IMAP_TOKEN_IDENTITY for an unbound token, else None. The door
     # acts for THIS and never for the IMAP username, which is free text.
@@ -116,6 +124,8 @@ def resolve_token(
     verify: Optional["TokenVerifier"] = None,
     authenticate: Optional[Authenticator] = None,
     whoami: Optional[Callable[[str], Optional[str]]] = None,
+    client_ip: Optional[str] = None,
+    door_login: Optional[Callable[[str, str, Optional[str]], Optional["DoorLogin"]]] = None,
 ) -> Identity:
     """Map an IMAP (username, password) to a Postern Identity, or raise AuthError.
 
@@ -146,6 +156,20 @@ def resolve_token(
         if verify is not None and not verify(token):
             raise AuthError("Postern API rejected the token")
         return Identity(username=username, token=token, identity=_bound_identity(cfg, token, whoami))
+
+    if cfg.door_login:
+        # #1008: the SAME password login webmail uses, bound at the Worker. The door holds
+        # only the door slot; the Worker throttles, verifies and mints a short-lived
+        # credential, and the door acts with THAT credential and the address the Worker
+        # returned. No door-held service token is read in this mode.
+        if not password:
+            raise AuthError("password required")
+        if door_login is None:
+            raise ConfigError("native door login requires a login callable (none supplied)")
+        login = door_login(username, password, client_ip)
+        if login is None:
+            raise AuthError("authentication failed")
+        return Identity(username=username, token=login.credential, identity=login.identity)
 
     if cfg.auth_mode in SERVICE_TOKEN_MODES:
         # Step 1: authenticate the USER against the backend.
@@ -234,6 +258,73 @@ class NativeVerifier:
         # Worker returns 200 {ok:false} on a bad credential (so the relay maps it
         # to SMTP 535); that is a clean auth failure here, not a backend fault.
         return bool(data.get("ok"))
+
+
+class NativeDoorVerifier:
+    """Exchange a password for a door credential via POST /api/door/login (#1008).
+
+    Gated by the door slot token. The password and the credential are never logged. A bad
+    login (200 {ok:false}) and a lockout (429) are both a plain failed login here: the door
+    never tells a client which, and the Worker's own throttle holds the lock. A 401 on OUR
+    slot token, a 403 (door login disabled on the Worker), a 5xx or an unreachable Worker is
+    a backend fault: logged, never counted toward the user's lockout.
+    """
+
+    def __init__(self, cfg: Config, transport: Any = None) -> None:
+        if not cfg.door_token:
+            raise ConfigError("native door login needs POSTERN_API_TOKEN_DOOR")
+        self._url = cfg.api_url + "/api/door/login"
+        self._logout_url = cfg.api_url + "/api/door/logout"
+        self._token = cfg.door_token
+        self._transport = transport or _HttpTransport(cfg.api_timeout)
+
+    def __call__(self, username: str, password: str, client_ip: Optional[str]) -> Optional[DoorLogin]:
+        if not username or not password:
+            return None
+        payload = {"username": username, "password": password}
+        if client_ip:
+            payload["clientIp"] = client_ip
+        req = urllib.request.Request(self._url, data=json.dumps(payload).encode("utf-8"), method="POST")
+        req.add_header("Authorization", f"Bearer {self._token}")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", "postern-imap")
+        try:
+            status, raw = self._transport(req)
+        except PosternError as exc:
+            raise AuthBackendError(f"door login unreachable: {exc}") from exc
+        if status == 429:
+            return None
+        if status == 401:
+            raise AuthBackendError("door login rejected the door slot token (door misconfig)")
+        if status == 403:
+            raise AuthBackendError("door login refused by the Worker (native auth is off there)")
+        if status // 100 != 2:
+            raise AuthBackendError(f"door login returned HTTP {status}")
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise AuthBackendError(f"invalid JSON from door login: {exc}") from exc
+        if not data.get("ok"):
+            return None
+        ident = data.get("identity")
+        address = ident.get("from") if isinstance(ident, dict) else None
+        credential = data.get("credential")
+        if not isinstance(address, str) or not address or not isinstance(credential, str) or not credential:
+            raise AuthBackendError("door login answered ok without an identity and a credential")
+        return DoorLogin(identity=address.strip().lower(), credential=credential)
+
+    def logout(self, credential: str) -> None:
+        """Revoke one door credential (best effort; the idle expiry covers a miss)."""
+        req = urllib.request.Request(self._logout_url, data=b"{}", method="POST")
+        req.add_header("Authorization", f"Bearer {credential}")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", "postern-imap")
+        try:
+            self._transport(req)
+        except PosternError:
+            pass
 
 
 # --- ldap: direct-bind + self-read against the directory over TLS (#77/#182) --
@@ -477,6 +568,7 @@ def build_portal(
     authenticate: Optional[Authenticator] = None,
     throttle=None,
     whoami: Optional[Callable[[str], Optional[str]]] = None,
+    door_login: Optional[Callable[[str, str, Optional[str]], Optional[DoorLogin]]] = None,
 ):
     """Build a twisted.cred Portal whose login() yields an IMAP IAccount.
 
@@ -501,7 +593,12 @@ def build_portal(
     # to; a test that injects `verify` supplies its own `whoami` or none.
     if whoami is None and verify is None and cfg.auth_mode in USER_TOKEN_MODES:
         whoami = _whoami_for(cfg)
-    if cfg.auth_mode in SERVICE_TOKEN_MODES:
+    door_verifier: Optional[NativeDoorVerifier] = None
+    if cfg.door_login:
+        door_verifier = NativeDoorVerifier(cfg)
+        if door_login is None:
+            door_login = door_verifier
+    elif cfg.auth_mode in SERVICE_TOKEN_MODES:
         if authenticate is None:
             authenticate = build_authenticator(cfg)
     elif verify is None:
@@ -550,6 +647,7 @@ def build_portal(
             d = in_pool(
                 resolve_token, cfg, username, password,
                 verify=verify, authenticate=authenticate, whoami=whoami,
+                client_ip=getattr(creds, "peer_host", None), door_login=door_login,
             )
 
             def _ok(identity):
@@ -585,12 +683,23 @@ def build_portal(
             account = PosternAccount(
                 cfg, avatar_id.username, avatar_id.token, identity=avatar_id.identity
             )
+            logout = lambda: None  # noqa: E731
+            if door_verifier is not None:
+                credential = avatar_id.token
+
+                def logout() -> None:
+                    # The connection closed: revoke its door credential. Off the reactor
+                    # thread (a blocking HTTP call), fire and forget; the idle expiry
+                    # covers a logout that never lands.
+                    in_pool(door_verifier.logout, credential).addErrback(
+                        lambda f: log.msg("postern-imap: door logout failed: " + f.getErrorMessage())
+                    )
             # #416: this is the ONE place the threaded shell is installed. The account
             # and its mailboxes stay plain synchronous objects everywhere else (their
             # own suites drive them directly); production gets the shell that runs the
             # blocking worker calls in the reactor threadpool.
             # (interface, avatar, logout-callable)
-            return imap4.IAccount, ThreadedAccount(account), lambda: None
+            return imap4.IAccount, ThreadedAccount(account), logout
 
     p = portal.Portal(_Realm())  # type: ignore[arg-type]
     p.registerChecker(_Checker())  # type: ignore[arg-type]
