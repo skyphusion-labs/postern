@@ -28,7 +28,7 @@
 //     (`search.debug`) with the mode, the limit and the query LENGTH, never the query.
 
 import type { AuditActor } from "./adminkit";
-import { auditStatement } from "./adminkit";
+import { auditStatement, OPERATOR_ACTOR } from "./adminkit";
 import * as store from "./store";
 
 /** Vectorize's own topK ceiling with returnMetadata "all" (store.ts VECTOR_TOPK_MAX). */
@@ -91,12 +91,14 @@ export async function handleSearchDebug(
   defaults: SearchDefaults,
 ): Promise<Response | null> {
   if (request.method !== "GET") return null;
-  // Before the flag check, so the admin slot cannot even learn whether the route is armed.
-  if (actor.id === ADMIN_SLOT_ACTOR) {
+  // Before the flag check, so no other credential can learn whether the route is armed. An
+  // allow-list: only the operator (the static `both` token) passes; the admin-only slot and any
+  // credential type added later are refused (#1029 M15).
+  if (actor.id !== OPERATOR_ACTOR.id) {
     await auditStatement(
       env,
       new Date().toISOString(),
-      { action: "search.debug", outcome: "refused", detail: { reason: "admin-slot" } },
+      { action: "search.debug", outcome: "refused", detail: { reason: actor.id === ADMIN_SLOT_ACTOR ? "admin-slot" : "not-operator" } },
       undefined,
       actor,
     ).run();

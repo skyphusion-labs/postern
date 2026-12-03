@@ -19,6 +19,22 @@ Worker v1.19.0 or later** (send records, #986): roll the Worker before the relay
 mapped by its error code (in progress 451; outcome unknown 554 with text saying the mail may have
 been sent; other 409 554), with fixed reply text.
 
+**Security hardening (pn1203c follow-ups, #1028).**
+
+- The account write and the end of that user's browser sessions and door credentials are now one
+  database batch, for the operator reset, the From change, the disable, the delete, the legacy
+  rotate and delete, and the user's own password change. A teardown that cannot be written rolls the
+  write back. The decision to tear down is made in SQL inside the batch, not from an earlier read.
+  The replacement session of a password change is written only while the new password is still the
+  stored one, so a reset landing in the gap leaves no session.
+- The IMAP door checks a bound credential on its own timer (`POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS`,
+  30 by default, independent of the mail poll) that starts at login, and on every NOOP, in
+  every folder and with no folder selected; checks in flight are shared; a broken tick loop closes the connection; and closes with `* BYE` when the Worker refuses it or
+  cannot be asked three checks in a row. The check is one `GET /api/whoami`; a young positive
+  answer (5 s) is reused. An idle connection still keeps its credential's `last_used_at` fresh.
+- The operator check on the admin-only debug routes admits the static `both` token by name.
+- New post-deploy check `inbound/scripts/check-d1-changes.mjs` (see `docs/OPERATIONS.md` section 4.5).
+
 ## v1.22.0
 
 MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the

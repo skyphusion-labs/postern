@@ -92,13 +92,14 @@ To roll back, restore the four secrets and unset the slot.
 - Disabling an account is read live, not a revoke: when the account is enabled again, its unexpired personal tokens work again. Use `POST /api/admin/revoke-tokens/{username}` to end them.
 - `WEBMAIL_AUTH_BACKEND` other than `native` turns this off: no door login, no personal tokens.
 - **How fast an open IMAP connection ends, and when it does not.**
-  - The BYE comes at the next command or the next poll, not at once. A client idling in a read
-    folder (INBOX and the like) hears it within one poll interval (`POSTERN_IMAP_POLL_SECONDS`,
-    30 by default). A client idling in Drafts is not polled against the Worker, so it hears it at
-    its next command. With `POSTERN_IMAP_POLL_SECONDS=0` there is no poll at all: a silent
-    connection ends at its next command and is served nothing before that.
-  - While the door cannot reach the Worker it gets no 401. A revoked session stays open and can
-    still read what the door already holds in memory.
+  - The BYE comes at the next check, not at once. The door asks the Worker about the credential
+    on its own timer, started at login (`POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS`, 30 by default,
+    independent of the mail poll), and on every NOOP, whatever folder is selected or none. A client
+    idling anywhere hears it within one interval. With the timer set to `0` a silent connection
+    ends at its next command or NOOP and is served nothing before that.
+  - While the door cannot reach the Worker it gets no 401, but three checks in a row that get no
+    answer close the connection, so a Worker outage ends open connections within three intervals.
+    Until then a revoked session can still read what the door already holds in memory.
   - The revoke when a connection closes is best effort. A missed one leaves the credential valid
     until its 30 minute idle limit.
   - Legacy native, `ldap` and `system` modes have none of this. "Unchanged" means an open IMAP

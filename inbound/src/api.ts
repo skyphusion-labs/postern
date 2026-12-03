@@ -1635,10 +1635,15 @@ function memberWriteScope(resolution: AuthResolution): store.AccessScope {
   return member ? [member] : "estate";
 }
 
-/** Who an admin-route action is audited as (#904): the `svc_admin` service principal for
- *  the admin-only slot, else the operator (`svc_both`). Only those two reach an admin route. */
-function adminActorOf(resolution: AuthResolution): AuditActor {
-  return resolution.scope === "admin" && !resolution.caps ? { kind: "service", id: "svc_admin" } : OPERATOR_ACTOR;
+/** Who an admin-route action is audited as (#904): the `svc_admin` service principal for the
+ *  admin-only slot, the operator (`svc_both`) for the static `both` token, by name. Anything
+ *  else is `svc_unrecognized`: a handler that needs the operator allow-lists `svc_both`, so a
+ *  credential type added later (one that gains an admin cap, say) is refused until someone
+ *  decides it should be admitted (#1029 M15). */
+export function adminActorOf(resolution: AuthResolution): AuditActor {
+  if (resolution.scope === "admin" && !resolution.caps) return { kind: "service", id: "svc_admin" };
+  if (resolution.scope === "both" && !resolution.caps && !resolution.viaSession) return OPERATOR_ACTOR;
+  return { kind: "service", id: "svc_unrecognized" };
 }
 
 /** The scope of a flags or move write, widened by organize grants (#740 S2).
@@ -2600,7 +2605,7 @@ function transportAuthorized(request: Request, env: Env): boolean {
 // is what `boundReadMember` and `agentEstateRead` both read. The earlier wording here said
 // no Bearer carries caps, which was wrong for the registry case and is the discriminator
 // #718 turns on, so it is corrected rather than left to mislead the next reader.
-interface AuthResolution extends TokenResolution {
+export interface AuthResolution extends TokenResolution {
   caps?: string[];
   /** Set only for a RUNTIME agent identity (#801): its stable agent_identities id. */
   identityId?: string;
