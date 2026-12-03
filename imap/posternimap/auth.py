@@ -44,7 +44,7 @@ import hashlib
 import hmac
 import json
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .client import PosternAuthError, PosternClient, PosternError, _HttpTransport
@@ -62,7 +62,7 @@ class DoorLogin:
     """A successful POST /api/door/login: the address and the credential the Worker minted."""
 
     identity: str
-    credential: str
+    credential: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ class Identity:
     """The result of a successful login: who, and the API token to act with."""
 
     username: str
-    token: str
+    token: str = field(repr=False)
     # The address the Worker binds the presented token to (token / fixed modes), or the
     # operator-set POSTERN_IMAP_TOKEN_IDENTITY for an unbound token, else None. The door
     # acts for THIS and never for the IMAP username, which is free text.

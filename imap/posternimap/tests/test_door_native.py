@@ -29,7 +29,7 @@ from posternimap.config import Config, ConfigError
 try:
     from twisted.cred.credentials import UsernamePassword
     from twisted.cred.error import UnauthorizedLogin
-    from twisted.internet import task
+    from twisted.internet import defer, task, threads
     from twisted.mail import imap4
     from twisted.test.proto_helpers import StringTransport
     from twisted.trial import unittest as trial_unittest
@@ -577,3 +577,120 @@ class ExpungeRefusalTextTest(unittest.TestCase):
 
         src = inspect.getsource(mailbox.PosternMailbox.expunge)
         self.assertIn("this credential cannot delete", src)
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class RealLoginWiringTest(trial_unittest.TestCase):
+    """T8 through the REAL login entry point (PosternIMAP4Server.authenticateLogin), not a
+    hand-attached watch: deleting the watch callback from authenticateLogin must turn these red."""
+
+    def setUp(self):
+        self.worker = _StubWorker()
+        self.addCleanup(self.worker.stop)
+        self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+
+    def _server(self):
+        from posternimap.auth import build_portal
+
+        server = PosternIMAP4Server()
+        server.portal = build_portal(self.cfg)
+        transport = StringTransport()
+        server.makeConnection(transport)
+        self.addCleanup(server.setTimeout, None)
+        return server, transport
+
+    def _pause(self, t=0.4):
+        from twisted.internet import reactor
+
+        return task.deferLater(reactor, t, lambda: None)
+
+    @staticmethod
+    def _swallow(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+    @defer.inlineCallbacks
+    def test_login_then_a_command_that_gets_401_ends_the_connection(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.assertIn(("POST", "/api/door/login"), [(m, p) for (m, p, _b, _body) in self.worker.seen])
+        self.worker.live.discard(CRED)
+        acct = result[1].account
+        yield threads.deferToThread(lambda: self._swallow(acct._client().whoami))
+        yield self._pause()
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
+
+    @defer.inlineCallbacks
+    def test_login_then_a_noop_refresh_that_gets_401_ends_the_connection(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        mbox = yield defer.maybeDeferred(result[1].select, "INBOX")
+        self.assertIsNotNone(mbox)
+        server.mbox = mbox
+        server.state = "select"
+        self.worker.live.discard(CRED)
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._pause()
+        self.flushLoggedErrors()
+        self.assertGreater(len(self.worker.seen), before, "NOOP made no Worker call")
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
+
+    @defer.inlineCallbacks
+    def test_login_then_a_timed_poll_tick_that_gets_401_ends_the_connection(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        mbox = yield defer.maybeDeferred(result[1].select, "INBOX")
+        inner = mbox
+        for name in ("mailbox", "_mailbox", "_inner"):
+            try:
+                inner = object.__getattribute__(mbox, name)
+                break
+            except AttributeError:
+                continue
+        inner.addListener(server)
+        self.addCleanup(inner._stop_poll)
+        self.worker.live.discard(CRED)
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(inner._poll_tick)
+        yield self._pause()
+        self.flushLoggedErrors()
+        self.assertGreater(len(self.worker.seen), before, "the tick made no Worker call")
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
+
+
+class EntrypointDoorSlotTest(unittest.TestCase):
+    """T7 (config): the slot loads from POSTERN_API_TOKEN_DOOR_FILE like the other secrets."""
+
+    def _run(self, env_extra, secret=None):
+        import os
+        import subprocess
+        import tempfile
+
+        script = os.path.join(os.path.dirname(__file__), "..", "..", "docker-entrypoint.sh")
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            if secret is not None:
+                p = os.path.join(d, "door")
+                with open(p, "w") as fh:
+                    fh.write(secret)
+                env["POSTERN_API_TOKEN_DOOR_FILE"] = p
+            env.update(env_extra)
+            return subprocess.run(["sh", script, "sh", "-c", 'printf "%s" "${POSTERN_API_TOKEN_DOOR:+SET}:${POSTERN_API_TOKEN_DOOR_FILE:+FILE}"'], env=env, capture_output=True, text=True)
+
+    def test_the_door_slot_is_loaded_from_its_file_form(self):
+        r = self._run({}, secret="door-slot-value")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "SET:")
+        self.assertIn("POSTERN_API_TOKEN_DOOR from POSTERN_API_TOKEN_DOOR_FILE (SET)", r.stderr)
+        self.assertNotIn("door-slot-value", r.stderr + r.stdout)
+
+    def test_an_unreadable_door_file_stops_the_start(self):
+        r = self._run({"POSTERN_API_TOKEN_DOOR_FILE": "/nonexistent/door"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not readable", r.stderr)

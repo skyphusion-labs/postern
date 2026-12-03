@@ -38,5 +38,7 @@ load_secret POSTERN_API_TOKEN
 load_secret POSTERN_API_TOKEN_DELETE
 load_secret POSTERN_API_TOKEN_IMAP
 load_secret POSTERN_TRANSPORT_TOKEN
+# #1008: the door slot (native mode: one password login, per-user door credential).
+load_secret POSTERN_API_TOKEN_DOOR
 
 exec "$@"
