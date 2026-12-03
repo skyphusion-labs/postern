@@ -106,6 +106,7 @@ const PROBES: Record<string, string> = {
 
 /** Read routes that answer about something OTHER than stored mail, and why. */
 const EXEMPT: Record<string, string> = {
+  "door-logout": "#1008: a door credential revokes itself; it reads no mail",
   "self-delegation-grantees":
     "#740 S5: the roster of live agent identities a human may grant to (id, name, From); it is not stored mail, so no read scope narrows it",
   "self-delegations-list":

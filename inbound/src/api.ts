@@ -66,6 +66,7 @@ import { handleSelfService } from "./selfservice";
 import { ROUTE_SCOPES, requiredScope, scopeSatisfies, type RouteScope } from "./routes";
 import { resolveHumanBearer } from "./humancred";
 import { handleTokens } from "./humantokens";
+import { handleDoorLogin, handleDoorLogout } from "./doorlogin";
 import {
   handleSession,
   resolveSession,
@@ -735,6 +736,18 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (request.method === "POST" && path === "/api/imap/import") {
       return await handleImapImport(request, env, ctx);
     }
+    // #1008: the human edition, for a credential with a bound identity (the IMAP door acting as
+    // the user, or a token). The identity is the credential's own, never a body field.
+    if (request.method === "POST" && path === "/api/import") {
+      const own = resolution.identity?.from;
+      if (!own || !isHuman(resolution)) {
+        throw new MailboxError("E_IDENTITY_REQUIRED", "import needs a human credential with a bound identity", 403);
+      }
+      return await handleImapImport(request, env, ctx, own.trim().toLowerCase());
+    }
+    // #1008: the IMAP door's password login and logout.
+    if (request.method === "POST" && path === "/api/door/login") return await handleDoorLogin(request, env);
+    if (request.method === "POST" && path === "/api/door/logout") return await handleDoorLogout(env, resolution);
 
     // --- the IMAP door reads MEMBERSHIP from here (#438) ---
     // The door used to parse its own POSTERN_IMAP_VIEWER_ROLES, a verbatim mirror of
@@ -2161,9 +2174,19 @@ async function handleImapImport(
   request: Request,
   env: Env,
   ctx: ExecutionContext,
+  /** #1008: the caller's own bound identity, for the human route. Absent on the door route. */
+  bound?: string,
 ): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(request);
-  const identity = requireImapIdentity(body.identity, env);
+  let identity: string;
+  if (bound !== undefined) {
+    if (body.identity !== undefined && (typeof body.identity !== "string" || body.identity.trim().toLowerCase() !== bound)) {
+      throw new MailboxError("E_IDENTITY_MISMATCH", "identity must be the credential's own, or omitted", 403);
+    }
+    identity = bound;
+  } else {
+    identity = requireImapIdentity(body.identity, env);
+  }
   const folder = body.folder;
   if (folder !== "sent" && folder !== "archive" && folder !== "trash" && folder !== "junk") {
     throw new MailboxError("E_VALIDATION_ERROR", "folder must be sent, archive, trash, or junk");
@@ -2782,6 +2805,7 @@ async function resolveToken(request: Request, env: Env): Promise<AuthResolution 
     ["imap", tokenSet(env.POSTERN_API_TOKEN_IMAP)],
     ["organize", tokenSet(env.POSTERN_API_TOKEN_ORGANIZE)],
     ["admin", tokenSet(env.POSTERN_API_TOKEN_ADMIN)],
+    ["door", tokenSet(env.POSTERN_API_TOKEN_DOOR)],
   ];
 
   let matched: Scope | null = null;

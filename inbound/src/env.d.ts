@@ -193,6 +193,14 @@ interface Env {
    */
   POSTERN_API_TOKEN_ADMIN?: string;
   /**
+   * The IMAP DOOR slot (#1008). A comma SET like the others (#154). A match resolves to the
+   * `door` scope, which satisfies POST /api/door/login and nothing else: it can read, send,
+   * delete and organize no mail. The door host holds this one secret for the native mode and
+   * exchanges each user's password for a short-lived door credential. Rotate it on its own with
+   * `wrangler secret put POSTERN_API_TOKEN_DOOR`. Unset: door login answers 401 for everyone.
+   */
+  POSTERN_API_TOKEN_DOOR?: string;
+  /**
    * #950: arms GET /api/admin/search-debug, the raw Vectorize ranking behind a search.
    * OFF unless exactly `1` or `true`; unset, empty or anything else answers 404. A query
    * plus the ids that match it is a content oracle over the whole estate, so set it for a
