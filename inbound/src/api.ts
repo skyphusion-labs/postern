@@ -14,7 +14,7 @@
 
 import PostalMime from "postal-mime";
 import * as store from "./store";
-import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, type ParsedInbound } from "./ingest";
+import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, strictFromAddress, type ParsedInbound } from "./ingest";
 import { toArrayBuffer } from "./headers";
 import {
   send,
@@ -2185,11 +2185,22 @@ async function handleImapImport(
   const header = (name: string): string =>
     parsed.headers.find((h) => h.key.toLowerCase() === name)?.value ?? "";
   const from = header("from").trim();
-  const fromAddress = bareAddress(from);
-  const outbound = folder === "sent" || fromAddress === identity;
-  if (folder === "sent" && fromAddress !== identity) {
-    throw new MailboxError("E_IDENTITY_MISMATCH", "Sent APPEND From must equal identity", 403);
+  // ONE decision for all four folders: a row is the caller's own outbound copy only when the
+  // From is strictly shaped (a bare local@domain, or an optional display name and exactly one
+  // <local@domain>, nothing after it), every reader of the stored From (bareFromLower, the SQL
+  // twin) reads that same address, and it is the caller. Anything else is not an outbound copy:
+  // sent answers 400 or 403, the other folders store an inbound row for the caller only.
+  const strictFrom = strictFromAddress(from);
+  const strictOk = strictFrom !== null && store.bareFromLower(from) === strictFrom;
+  if (folder === "sent") {
+    if (!strictOk) {
+      throw new MailboxError("E_VALIDATION_ERROR", "Sent APPEND From must be a plain mailbox address");
+    }
+    if (strictFrom !== identity) {
+      throw new MailboxError("E_IDENTITY_MISMATCH", "Sent APPEND From must equal identity", 403);
+    }
   }
+  const outbound = strictOk && strictFrom === identity;
   const toHeader = header("to").trim();
   const cc = header("cc").trim();
   const bcc = header("bcc").trim();
@@ -2242,11 +2253,6 @@ async function handleImapImport(
   // operator-scoped door token, so there is no member to scope the placement to.
   if (mailbox) await store.moveMessages(env, [result.messageId], mailbox, "estate");
   return json({ ok: true, ...result, mailbox }, result.stored ? 201 : 200);
-}
-
-function bareAddress(value: string): string {
-  const angle = /<([^<>]+)>/.exec(value);
-  return (angle?.[1] ?? value.split(",")[0] ?? "").trim().toLowerCase();
 }
 
 // Email shape check (linear, no ReDoS) mirroring mailbox.ts, used to validate a

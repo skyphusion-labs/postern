@@ -1100,7 +1100,7 @@ export function viewForRecipient<
 ): T {
   if (viewers === undefined || !m.bcc) return m;
   const mine = viewerList(viewers);
-  if (m.direction === "outbound" && mine.includes(m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase()))) return m;
+  if (m.direction === "outbound" && mine.includes(bareFromLower(m.from))) return m;
   const hidden = new Set(parseRecipients(m.bcc).map((a) => a.toLowerCase()));
   for (const v of mine) hidden.delete(v);
   const out = { ...m, bcc: null, deliveredTo: m.deliveredTo.filter((a) => !hidden.has(a.toLowerCase())) };
@@ -1134,7 +1134,7 @@ function bccToGuard(q: { bccViewer?: string; bccRole?: string; to?: string }): {
   const sql =
     `NOT (${headerSet("m.bcc_addr")} LIKE ? ESCAPE '\\' AND ${headerSet("m.to_addr")} NOT LIKE ? ESCAPE '\\' ` +
     `AND ${headerSet("m.cc_addr")} NOT LIKE ? ESCAPE '\\' ` +
-    `AND NOT (m.direction = 'outbound' AND lower(m.from_addr) IN (${own.map(() => "?").join(", ")})))`;
+    `AND NOT (m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} IN (${own.map(() => "?").join(", ")})))`;
   return { sql, binds: [needle, needle, needle, ...own] };
 }
 
@@ -1146,7 +1146,7 @@ function bccToHidden(m: StoredMessageSummary, q: { bccViewer?: string; bccRole?:
   if (own.includes(to)) return false;
   const has = (field: string | null) => !!field && parseRecipients(field).some((a) => a.toLowerCase() === to);
   if (!has(m.bcc) || has(m.to) || has(m.cc)) return false;
-  return !(m.direction === "outbound" && own.includes(m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase())));
+  return !(m.direction === "outbound" && own.includes(bareFromLower(m.from)));
 }
 
 // --- Reads (CONTRACT section 1 / section 4) ---
@@ -1366,6 +1366,53 @@ function organizeAuditStatements(audit: OrganizeAudit, ids: readonly string[]): 
   });
 }
 
+/** The characters trimmed from around a From address, in SQL and in JS alike: space, tab, LF, CR
+ *  and NBSP. ONE set, so the two forms below cannot disagree about it. */
+const FROM_TRIM_JS = " \t\n\r\u00a0";
+const FROM_TRIM_SQL = "' ' || char(9, 10, 13, 160)";
+
+/** The bare, lower-cased address of a From column. An imported Sent copy keeps the header as
+ *  written, so "Alice <alice@x>" and "alice@x" are the same sender (postern#996). Exactly one
+ *  mailbox is read: a bare address, or one <angle-bracket> pair that ends the value. A value with
+ *  a NUL byte, more than one bracket pair, or text after the closing bracket reads as NO address
+ *  (''), so it is nobody's Sent copy. The address is data, compared whole, never a LIKE pattern.
+ *  bareFromLower is the JS twin; a test runs both on the same inputs. */
+export function fromAddrSql(col: string): string {
+  const lt = `instr(${col}, '<')`;
+  const gt = `instr(${col}, '>')`;
+  const count = (ch: string) => `(length(${col}) - length(replace(${col}, '${ch}', '')))`;
+  return (
+    `lower(CASE ` +
+    `WHEN instr(CAST(${col} AS BLOB), x'00') > 0 THEN '' ` +
+    `WHEN ${lt} = 0 AND ${gt} = 0 THEN trim(${col}, ${FROM_TRIM_SQL}) ` +
+    `WHEN ${count("<")} = 1 AND ${count(">")} = 1 AND ${gt} > ${lt} ` +
+    `AND trim(substr(${col}, ${gt} + 1), ${FROM_TRIM_SQL}) = '' ` +
+    `THEN trim(substr(${col}, ${lt} + 1, ${gt} - ${lt} - 1), ${FROM_TRIM_SQL}) ` +
+    `ELSE '' END)`
+  );
+}
+
+function trimFrom(v: string): string {
+  let i = 0;
+  let j = v.length;
+  while (i < j && FROM_TRIM_JS.includes(v[i])) i++;
+  while (j > i && FROM_TRIM_JS.includes(v[j - 1])) j--;
+  return v.slice(i, j);
+}
+
+/** The JS twin of fromAddrSql, folded the way SQLite lower() folds (ASCII only). */
+export function bareFromLower(from: string): string {
+  if (from.includes("\u0000")) return "";
+  const lt = from.indexOf("<");
+  const gt = from.indexOf(">");
+  let bare: string;
+  if (lt < 0 && gt < 0) bare = trimFrom(from);
+  else if (from.split("<").length === 2 && from.split(">").length === 2 && gt > lt && trimFrom(from.slice(gt + 1)) === "") {
+    bare = trimFrom(from.slice(lt + 1, gt));
+  } else return "";
+  return bare.replace(/[A-Z]+/g, (c) => c.toLowerCase());
+}
+
 /** "delivered to V, or authored by V" for ANY address in the scope (#425). Authored
  *  means SENT by postern as V: direction 'outbound' and from_addr = V. The From header
  *  of inbound mail is written by the sender, so it never makes V the author.
@@ -1397,7 +1444,7 @@ function baseAccessClause(scope: AccessScope, alias?: string): { sql: string; bi
   const binds: string[] = [];
   for (const viewer of viewers) {
     const member = membershipClause(viewer, { alias });
-    parts.push(`(${member.sql} OR (${p}direction = 'outbound' AND lower(${p}from_addr) = ?))`);
+    parts.push(`(${member.sql} OR (${p}direction = 'outbound' AND ${fromAddrSql(`${p}from_addr`)} = ?))`);
     binds.push(...member.binds, viewer);
   }
   return { sql: parts.length === 1 ? parts[0] : `(${parts.join(" OR ")})`, binds };
@@ -1446,7 +1493,7 @@ function exclusionClause(guard: AgentGuard, alias: string): { sql: string; binds
   const p = `${alias}.`;
   const set = `lower(COALESCE(${p}delivered_to, ',' || ${p}to_addr || ','))`;
   const key = `COALESCE(${p}thread_id, ${p}message_id)`;
-  const reaches = (a: string) => `(instr(${set}, ',' || ${a} || ',') > 0 OR (${p}direction = 'outbound' AND lower(${p}from_addr) = ${a}))`;
+  const reaches = (a: string) => `(instr(${set}, ',' || ${a} || ',') > 0 OR (${p}direction = 'outbound' AND ${fromAddrSql(`${p}from_addr`)} = ${a}))`;
   const marked =
     `EXISTS (SELECT 1 FROM delegation_exclusions x WHERE x.thread_id = ${key} AND x.revoked_at IS NULL AND ${reaches("x.address")})`;
   const clear =
@@ -2358,7 +2405,7 @@ function recipientWhere(
     directionBinds: [] as unknown[],
   };
   if (viewer && lens === "sent") {
-    out.direction = "m.direction = 'outbound' AND lower(m.from_addr) = ?";
+    out.direction = `m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} = ?`;
     out.directionBinds = [viewer];
     return out;
   }
@@ -2368,7 +2415,7 @@ function recipientWhere(
     out.membershipBinds = member.binds;
   }
   if (viewer && lens === "inbox") {
-    out.direction = "(m.direction = 'inbound' OR (m.direction = 'outbound' AND lower(m.from_addr) <> ?))";
+    out.direction = `(m.direction = 'inbound' OR (m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} <> ?))`;
     out.directionBinds = [viewer];
     return out;
   }
@@ -2420,7 +2467,7 @@ function accountWhere(
   if (lens === "inbox") {
     return {
       ...filtered(delivered, [...viewerMember.binds]),
-      direction: "(m.direction = 'inbound' OR (m.direction = 'outbound' AND lower(m.from_addr) <> ?))",
+      direction: `(m.direction = 'inbound' OR (m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} <> ?))`,
       directionBinds: [viewer],
     };
   }
@@ -2429,14 +2476,14 @@ function accountWhere(
     // use: to=X under lens=sent is "my sent mail that went to X".
     return {
       ...filtered(null, []),
-      direction: "m.direction = 'outbound' AND lower(m.from_addr) = ?",
+      direction: `m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} = ?`,
       directionBinds: [viewer],
     };
   }
   // Account boundary (delivered to V or authored by V), plus the exact stored
   // direction when one was asked for.
   return {
-    ...filtered(`(${delivered} OR (m.direction = 'outbound' AND lower(m.from_addr) = ?))`, [...viewerMember.binds, viewer]),
+    ...filtered(`(${delivered} OR (m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} = ?))`, [...viewerMember.binds, viewer]),
     direction: direction ? "m.direction = ?" : null,
     directionBinds: direction ? [direction] : [],
   };
@@ -2803,7 +2850,7 @@ export async function folders(
       label: "Inbox",
       predicate: identity
         ? "m.mailbox IS NULL AND " + access +
-          " AND (m.direction='inbound' OR (m.direction='outbound' AND lower(m.from_addr) <> ?))"
+          ` AND (m.direction='inbound' OR (m.direction='outbound' AND ${fromAddrSql("m.from_addr")} <> ?))`
         : "m.mailbox IS NULL AND m.direction='inbound'",
       binds: identity ? [...accessPredicate.binds, identity] : [],
     },
@@ -2811,7 +2858,7 @@ export async function folders(
       id: "sent",
       label: "Sent",
       predicate: identity
-        ? "m.mailbox IS NULL AND m.direction='outbound' AND lower(m.from_addr) = ?"
+        ? `m.mailbox IS NULL AND m.direction='outbound' AND ${fromAddrSql("m.from_addr")} = ?`
         : "m.mailbox IS NULL AND m.direction='outbound'",
       binds: identity ? [identity] : [],
     },
@@ -2841,7 +2888,7 @@ export async function folders(
       predicate:
         "m.mailbox IS NULL" +
         ` AND ${roleMember.sql}` +
-        " AND (m.direction='inbound' OR (m.direction='outbound' AND lower(m.from_addr) <> ?))",
+        ` AND (m.direction='inbound' OR (m.direction='outbound' AND ${fromAddrSql("m.from_addr")} <> ?))`,
       binds: [...roleMember.binds, role],
     });
   }
@@ -3167,7 +3214,7 @@ async function substrSearch(env: Env, q: SearchQuery): Promise<Page<SearchHit>> 
   const orClause = cols
     .map((c) =>
       c === "bcc_addr" && ownBcc
-        ? `(COALESCE(m.bcc_addr,'') LIKE ? ESCAPE '\\' AND m.direction = 'outbound' AND lower(m.from_addr) IN (${ownBcc.map(() => "?").join(", ")}))`
+        ? `(COALESCE(m.bcc_addr,'') LIKE ? ESCAPE '\\' AND m.direction = 'outbound' AND ${fromAddrSql("m.from_addr")} IN (${ownBcc.map(() => "?").join(", ")}))`
         : `COALESCE(m.${c},'') LIKE ? ESCAPE '\\'`,
     )
     .join(" OR ");
@@ -3410,7 +3457,7 @@ function passesViewerScope(
     if (!m.from.toLowerCase().includes(needle)) return false;
   }
   // SQLite lower() folds ASCII only; fold the same way so the comparison is the SQL one.
-  const fromLower = m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase());
+  const fromLower = bareFromLower(m.from);
   const authoredBy = (v: string) => m.direction === "outbound" && fromLower === v;
   const scope = accountViewer ?? viewer;
   // #422: under an account boundary, `viewer` here is the caller's to= RECIPIENT
