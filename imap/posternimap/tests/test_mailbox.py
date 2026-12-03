@@ -700,6 +700,33 @@ class MailboxTest(unittest.TestCase):
         self.assertIsNone(transport.last_import_payload)
         self.assertEqual(transport.last_move_payload["mailbox"], "trash")
 
+    def test_append_placement_moves_an_import_by_its_stored_id(self):
+        """An import is stored under a derived id and the worker answers a header-id
+        lookup with that row: the move names the stored id, never the header id."""
+        derived = "d" * 64
+        msgs = [
+            make_message(
+                derived,
+                direction="outbound",
+                body="my real body\r\n",
+                **{
+                    "from": "a@example.com",
+                    "to": "b@example.com",
+                    "subject": "the message the user filed",
+                    "receivedAt": "2026-07-18T12:00:00Z",
+                    "date": "2026-07-18T12:00:00Z",
+                },
+            )
+        ]
+        mb, transport = self._trash_mailbox_with_import(msgs)
+        get_by_stored_id = transport._get
+        transport._get = lambda mid: get_by_stored_id(derived if mid == self._COLLIDING_ID else mid)
+        raw = self._colliding_raw("the message the user filed", "my real body")
+        self._append_ok(mb, raw)
+        self.assertIsNone(transport.last_import_payload)
+        self.assertEqual(transport.last_move_payload["ids"], [derived])
+        self.assertEqual(transport.last_move_payload["mailbox"], "trash")
+
     def test_append_placement_same_content_other_direction_is_persisted(self):
         """Same From/Subject/Body but the stored row is inbound while the payload is
         from the bound identity (outbound): not the same message, so no move."""

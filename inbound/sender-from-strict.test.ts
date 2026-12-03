@@ -24,7 +24,7 @@ async function importAs(identity: string, from: string, folder = "sent") {
     env,
     ctx,
   );
-  const row = rows.find((r) => r.message_id === "st1@skyphusion.org");
+  const row = rows.find((r) => (r.claimed_id ?? r.message_id) === "st1@skyphusion.org");
   return { status: res.status, stored: row !== undefined, mime, row };
 }
 

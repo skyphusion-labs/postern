@@ -451,7 +451,7 @@ async function resolveThreadId(
   const ids = [...candidates].slice(0, Math.max(0, room));
   if (ids.length === 0) return messageId;
   const marks = ids.map(() => "?").join(", ");
-  type Row = { id: number; message_id: string; claimed_id: string | null; thread_id: string | null; trusted: number | null };
+  type Row = { id: number; message_id: string; claimed_id: string | null; thread_id: string | null; trusted: number | null; imported_by: string | null };
   // An imported row is a private copy for its importer. A whole-store lookup (real inbound
   // mail has no caller to scope to) skips it, so it is never the parent of mail that reaches
   // another user. A scoped lookup reads it only where the scope may read it (access.sql).
@@ -459,7 +459,7 @@ async function resolveThreadId(
   if (access.sql) where.push(access.sql);
   if (scope === "estate") where.push("imported_by IS NULL");
   const { results } = await db
-    .prepare(`SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE ${where.join(" AND ")}`)
+    .prepare(`SELECT id, message_id, claimed_id, thread_id, trusted, imported_by FROM messages WHERE ${where.join(" AND ")}`)
     .bind(...ids, ...ids, ...access.binds)
     .all<Row>();
   const wanted = new Set(ids);
@@ -468,7 +468,9 @@ async function resolveThreadId(
   for (const row of results ?? []) {
     if (!row.thread_id) continue;
     if (wanted.has(row.message_id) && !holder.has(row.message_id)) holder.set(row.message_id, row);
-    if (row.claimed_id && row.trusted === 1) {
+    // A scoped lookup reads only rows the scope may read, so an import in it is the scope's
+    // own: it holds the header id it carried, as a trusted claimant would.
+    if (row.claimed_id && (row.trusted === 1 || row.imported_by)) {
       const seen = trustedClaimant.get(row.claimed_id);
       if (!seen || row.id < seen.id) trustedClaimant.set(row.claimed_id, row);
     }
@@ -589,7 +591,35 @@ async function forkedMessageId(input: StoreInput): Promise<string> {
 }
 
 export async function put(env: Env, input: StoreInput, ctx: ExecutionContext): Promise<PutResult> {
+  if (input.importedBy) {
+    // An import never takes the header Message-ID. It is stored under a derived id (the
+    // importer is part of the hash) with the header id kept as claimed_id, so an importer
+    // chooses no stored message_id and a real delivery always gets the header id or its
+    // normal fork. A repeat of the same import derives the same id and is a no-op.
+    return await putRow(env, { ...input, messageId: await forkedMessageId(input) }, ctx, true, input.messageId);
+  }
   return await putRow(env, input, ctx, false, input.claimedId ?? null);
+}
+
+/**
+ * The row an importer stored under a derived id, found by the header Message-ID it carried.
+ * Only for the importer itself (imported_by is one of `viewers`): the IMAP door asks for a
+ * Message-ID before an APPEND and needs the stored row it would otherwise import again.
+ */
+export async function importedIdFor(
+  env: Env,
+  headerId: string,
+  viewers: string | readonly string[],
+): Promise<string | null> {
+  const who = viewerList(viewers);
+  if (who.length === 0) return null;
+  const marks = who.map(() => "?").join(", ");
+  const row = await env.DB.prepare(
+    `SELECT message_id FROM messages WHERE claimed_id = ? AND imported_by IN (${marks}) ORDER BY id LIMIT 1`,
+  )
+    .bind(headerId, ...who)
+    .first<{ message_id: string }>();
+  return row?.message_id ?? null;
 }
 
 /** `forked` marks the one retry `put` allows itself: the stored id was already taken by

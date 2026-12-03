@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { handleApi } from "./src/api";
 import { ingest } from "./src/ingest";
+import * as store from "./src/store";
 import { sha256Hex } from "./src/sendidentity";
 import { mintNativeSession, SESSION_COOKIE, CSRF_COOKIE } from "./src/session";
 import { hashSecret } from "./src/smtpcreds";
@@ -27,8 +28,9 @@ const USERS = [A, B, C, D];
 
 type Json = Record<string, any>;
 
-async function setup() {
+async function setup(extra: Record<string, unknown> = {}) {
   const r = realEnv({
+    ...extra,
     WEBMAIL_AUTH_BACKEND: "native",
     DEFAULT_FROM: "agent@skyphusion.org",
     POSTERN_API_TOKEN_IMAP: IMAP_TOKEN,
@@ -201,7 +203,9 @@ describe("an imported message is visible to its importer only (postern#1001)", (
       expect(after.delivered_to).toBe(before.delivered_to);
       expect(after.imported_by).toBeNull();
       expect((await s.get(`/api/messages/${encodeURIComponent(stored.messageId)}`, B)).status).toBe(200);
-      expect((await s.get(`/api/messages/${encodeURIComponent(stored.messageId)}`, A)).status).toBe(404);
+      // Asked by the header id, the importer gets their own import, never the other user's row.
+      const byHeader = await s.get(`/api/messages/${encodeURIComponent(stored.messageId)}`, A);
+      expect(byHeader.json.message?.messageId).toBe(rowId(res));
       expect((await s.get(`/api/messages/${encodeURIComponent(rowId(res))}`, A)).status).toBe(200);
       expect((await s.get(`/api/messages/${encodeURIComponent(rowId(res))}`, B)).status).toBe(404);
     });
@@ -243,7 +247,7 @@ describe("an imported message is visible to its importer only (postern#1001)", (
     const delivered = await ingest(s.env, { messageId: "ord2@x", from: C, to: B, subject: "quarterly plan", text: "zebra hello" }, s.ctx);
     const imp = await s.doImport(A, "archive", s.mime({ id: "ord2@x", from: C, to: B }));
     expect((await s.get(`/api/messages/${encodeURIComponent(delivered.messageId)}`, B)).status).toBe(200);
-    expect((await s.get(`/api/messages/${encodeURIComponent(delivered.messageId)}`, A)).status).toBe(404);
+    expect((await s.get(`/api/messages/${encodeURIComponent(delivered.messageId)}`, A)).json.message?.messageId).toBe(rowId(imp));
     expect((await s.get(`/api/messages/${encodeURIComponent(rowId(imp))}`, A)).status).toBe(200);
     expect((await s.get(`/api/messages/${encodeURIComponent(rowId(imp))}`, B)).status).toBe(404);
   });
@@ -327,6 +331,91 @@ describe("an imported message is visible to its importer only (postern#1001)", (
 });
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+describe("an import never takes the header Message-ID (postern#1001)", () => {
+  for (const [label, folder, from] of [["archive, same content", "archive", D], ["sent, own From", "sent", A]] as const) {
+    it(`import first (${label}), then the real delivery, then a reply: the reply joins the recipient's message`, async () => {
+      const s = await setup();
+      const imp = await s.doImport(A, folder, s.mime({ id: "r1@x", from, to: B }));
+      expect(imp.status, imp.text).toBe(201);
+      expect(rowId(imp)).not.toBe("r1@x");
+      expect(s.rows(rowId(imp))[0]!.claimed_id).toBe("r1@x");
+      const m = await ingest(s.env, { messageId: "r1@x", from: D, to: B, subject: "quarterly plan", text: "zebra hello" }, s.ctx);
+      expect(m.messageId).toBe("r1@x");
+      const reply = await ingest(s.env, { messageId: "r1r@x", from: D, to: B, subject: "Re: quarterly plan", text: "reply", inReplyTo: "<r1@x>" }, s.ctx);
+      expect(reply.threadId).toBe(m.threadId);
+    });
+  }
+
+  it("control, no import: the delivery, then a reply, joins the recipient's thread", async () => {
+    const s = await setup();
+    const m = await ingest(s.env, { messageId: "r1c@x", from: D, to: B, subject: "quarterly plan", text: "zebra hello" }, s.ctx);
+    const reply = await ingest(s.env, { messageId: "r1cr@x", from: D, to: B, subject: "Re: quarterly plan", text: "reply", inReplyTo: "<r1c@x>" }, s.ctx);
+    expect(reply.threadId).toBe(m.threadId);
+  });
+
+  it("two imports first, then the real delivery: the delivery is stored and the recipient reads it", async () => {
+    const t = await setup();
+    await t.doImport(A, "archive", t.mime({ id: "r2@x", from: D, to: A, subject: "x", body: "y" }));
+    const twin = await ingest(t.env, { messageId: "r2@x", from: D, to: B, subject: "quarterly plan", text: "zebra hello" }, t.ctx);
+    const s = await setup();
+    const one = await s.doImport(A, "archive", s.mime({ id: "r2@x", from: D, to: A, subject: "x", body: "y" }));
+    const two = await s.doImport(A, "archive", s.mime({ id: twin.messageId, from: D, to: A, subject: "x2", body: "y2" }));
+    expect(one.status, one.text).toBe(201);
+    expect(two.status, two.text).toBe(201);
+    const stored = await ingest(s.env, { messageId: "r2@x", from: D, to: B, subject: "quarterly plan", text: "zebra hello" }, s.ctx);
+    expect(stored.stored).toBe(true);
+    expect((await s.get(`/api/messages/${encodeURIComponent(stored.messageId)}`, B)).status).toBe(200);
+  });
+
+  it("an imported two-message conversation still threads for its importer, and for nobody else", async () => {
+    const s = await setup();
+    const first = await s.doImport(A, "archive", s.mime({ id: "c1@x", from: D, to: A, subject: "plan", body: "zebra one" }));
+    const second = await s.doImport(A, "archive", s.mime({ id: "c2@x", from: A, to: D, subject: "Re: plan", body: "zebra two", irt: "c1@x" }));
+    expect(tidOf(second)).toBe(tidOf(first));
+    const thread = await s.get(`/api/threads/${encodeURIComponent(tidOf(first))}`, A);
+    expect((thread.json.messages ?? []).length).toBe(2);
+    expect((await s.get(`/api/threads/${encodeURIComponent(tidOf(first))}`, B)).json.messages ?? []).toEqual([]);
+  });
+
+  it("the door finds an import by its header id for its importer only; a repeat import is 200 with the same id", async () => {
+    const s = await setup();
+    const raw = s.mime({ id: "d1@x", from: D, to: A, subject: "plan", body: "zebra one" });
+    const one = await s.doImport(A, "archive", raw);
+    expect(one.status, one.text).toBe(201);
+    const found = await s.get(`/api/messages/${encodeURIComponent("d1@x")}`, A);
+    expect(found.status, found.text).toBe(200);
+    expect(found.json.message.messageId).toBe(rowId(one));
+    expect((await s.get(`/api/messages/${encodeURIComponent("d1@x")}`, B)).status).toBe(404);
+    const two = await s.doImport(A, "archive", raw);
+    expect(two.status).toBe(200);
+    expect(rowId(two)).toBe(rowId(one));
+    expect(s.raw.prepare("SELECT count(*) AS n FROM messages").get()).toEqual({ n: 1 });
+  });
+
+  it("a delivery to a role address that meets an identical import never adds the role owner to the import", async () => {
+    const s = await setup({ FILE_ALSO_UNDER: `abuse@skyphusion.org=${B}` });
+    const imp = await s.doImport(A, "archive", s.mime({ id: "m1@x", from: D, to: A, subject: "quarterly plan", body: "zebra hello" }));
+    expect(imp.status, imp.text).toBe(201);
+    const before = s.rows(rowId(imp)).find((r) => r.message_id === rowId(imp))!.delivered_to;
+    const d = await ingest(s.env, { messageId: rowId(imp), from: D, to: "abuse@skyphusion.org", subject: "quarterly plan", text: "zebra hello" }, s.ctx);
+    expect(d.messageId).not.toBe(rowId(imp));
+    const after = s.rows(rowId(imp)).find((r) => r.message_id === rowId(imp))!.delivered_to;
+    expect(after).toBe(before);
+    expect((await s.get(`/api/messages/${encodeURIComponent(rowId(imp))}`, B)).status).toBe(404);
+  });
+
+  it("an imported Sent copy seeds no unread mark for any recipient", async () => {
+    const s = await setup({ ALLOWED_FROM_DOMAIN: "skyphusion.org" });
+    const put = await store.put(s.env, {
+      messageId: "seed@x", direction: "outbound", from: A, to: B, subject: "plan", date: "Sat, 18 Jul 2026 00:00:00 +0000",
+      bodyText: "zebra hello", auth: { spf: "none", dkim: "none", dmarc: "none" }, trusted: true,
+      deliveredTo: [A, B], importedBy: A,
+    }, s.ctx);
+    expect(put.stored).toBe(true);
+    expect(s.seenFor(put.messageId)).toEqual([]);
+  });
+});
 
 describe("migration 0027 matches schema.sql", () => {
   const SCHEMA = readFileSync(join(HERE, "schema.sql"), "utf8");

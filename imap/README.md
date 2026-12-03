@@ -66,8 +66,7 @@ in #12.
   unread mark, or see it in a list, search, thread or folder count. An import never changes a
   message another user already holds (no recipient added, no folder move), and a message that
   later arrives by real delivery is stored as its own row, never joined to an import. An import
-  whose Message-ID is already held by a message the importer cannot read is stored as a separate
-  row under a derived id. Limits: a delegate with a read grant on the importing address reads the
+  is always stored under a derived id, with the Message-ID it carried kept as the claimed id. Limits: a delegate with a read grant on the importing address reads the
   import, as do the members of a role queue when the importing identity is the role address, and
   estate readers (the operator token, the RPC entrypoint, a door outside per-account mode) read
   every row.

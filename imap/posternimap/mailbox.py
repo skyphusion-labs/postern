@@ -1009,7 +1009,9 @@ class PosternMailbox:
                 # (#352 3.2), so an organize refusal is converted rather than raised
                 # as itself; the reason text is carried through unchanged.
                 try:
-                    self._organize().move_messages([mid], mailbox)
+                    # The stored id, not the header id: an import is stored under a derived
+                    # id and the worker answers a header-id lookup with that row.
+                    self._organize().move_messages([existing.message_id or mid], mailbox)
                 except OrganizeRejectedError as exc:
                     raise AppendRejectedError(str(exc)) from exc
                 return

@@ -25,8 +25,14 @@ mismatched MCP tag fails before it publishes.
   import reads only what the importer may read. A real delivery never joins an imported row and
   gets a row built from the delivered bytes, and a whole-store thread lookup skips imported rows.
   The same import twice by the same importer is still one row.
+- **An import is always stored under its own derived id**, with the Message-ID it carried kept
+  as the claimed id, so an importer chooses no stored id and a real delivery always gets the
+  Message-ID it arrived with. The importer's own conversation still threads, and the IMAP door
+  and the message read find an import by that Message-ID for its importer only. A repeat of an
+  import is still one row with the same id.
 - **Migration 0027** adds the `imported_by` column and index (additive, no marker). No binding,
-  var or secret. Imported rows made before this change keep their stored delivered set.
+  var or secret. Imported rows made before this change keep their stored delivered set. A self-hoster who
+  updates the Worker by hand must apply migration 0027 first.
 
 ## v1.20.1
 

@@ -1259,7 +1259,9 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const msg = hidden
         ? null
         : readScope
-          ? await store.get(env, id, readScope)
+          ? ((await store.get(env, id, readScope)) ??
+            // An import is stored under a derived id; its importer asks by the header id.
+            (getGuard ? null : await getImportedBy(env, id, readScope)))
           : await store.getUnscoped(env, id);
       // On the 404 as much as on the hit (#717). This route is where "not your mail" and
       // "no such mail" collapse into one answer, and they must STAY one answer: the body
@@ -3028,4 +3030,10 @@ function timingSafeEqual(a: string, b: string): boolean {
     mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return mismatch === 0;
+}
+
+/** The importer's own row for a header Message-ID, read through the same scoped reader. */
+async function getImportedBy(env: Env, headerId: string, readScope: string | readonly string[]) {
+  const stored = await store.importedIdFor(env, headerId, readScope);
+  return stored ? await store.get(env, stored, readScope) : null;
 }

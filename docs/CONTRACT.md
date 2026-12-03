@@ -742,9 +742,10 @@ feature generation behind while every suite stayed green.
 **private to the importing identity** (postern#1001): its delivered set is exactly the importer, whatever
 the folder and the From, and the To, Cc and Bcc headers are kept for the importer's own view only. No
 other address reads it, gets an unread mark for it, or finds it in list, search, thread or folder
-counts. An import never joins, moves or flags a row it did not create: when the Message-ID is already
-held by a row that is not this importer's own import, the import is stored as its own row under a
-derived id (`claimed_id` keeps the header id), and the folder placement runs scoped to the importer. A
+counts. An import never joins, moves or flags a row it did not create: an import is always stored under a
+derived id (the importer is part of the hash) and `claimed_id` keeps the header id, so an importer
+never chooses a stored `message_id`; a scoped thread lookup and the message read by Message-ID find
+an import by that claimed id for its importer only, and the folder placement runs scoped to the importer. A
 real delivery never joins an imported row either, and a whole-store thread lookup skips imported rows,
 so an import is never the parent of mail that reaches another user. Repeating the same import by the
 same importer answers `200 { stored:false }` with the same id. Read limits: a delegate with a read

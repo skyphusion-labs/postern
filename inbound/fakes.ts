@@ -755,14 +755,14 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
         // store.resolveThreadId: every thread candidate in one IN (...) query. Like SQL,
         // it returns the matching rows in no promised order; the store picks by
         // candidate order.
-        if (/SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE \(?message_id IN \(/i.test(sql)) {
+        if (/SELECT id, message_id, claimed_id, thread_id, trusted, imported_by FROM messages WHERE \(?message_id IN \(/i.test(sql)) {
           const skipImported = /imported_by IS NULL/i.test(sql);
           const ids = new Set(bound as string[]);
           const results = rows
             .filter((r) => ids.has(r.message_id) || (r.claimed_id != null && ids.has(r.claimed_id)))
             .filter((r) => !skipImported || r.imported_by == null)
             .reverse()
-            .map((r) => ({ id: r.id, message_id: r.message_id, claimed_id: r.claimed_id ?? null, thread_id: r.thread_id, trusted: r.trusted }));
+            .map((r) => ({ id: r.id, message_id: r.message_id, claimed_id: r.claimed_id ?? null, thread_id: r.thread_id, trusted: r.trusted, imported_by: r.imported_by ?? null }));
           return { results: results as unknown as T[] };
         }
         if (/FROM messages WHERE thread_id = \?/i.test(sql)) {
