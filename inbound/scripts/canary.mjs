@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Postern inbound MX canary (#987, section 4 of #980).
 //
-// Question it answers: does mail sent by Cloudflare Email Sending from a separate zone (the
-// account may be the same one as the worker's) reach the worker and get stored? That the
-// probe really crosses public MX is shown only by the injection control on #987, not assumed.
-// It is deliberately independent of the
+// Question it answers: does mail sent by the repo's canary-sender Worker (Cloudflare Email
+// Sending from a separate zone, to the canary address only) reach the postern worker and get
+// stored? That the probe really crosses public MX into Email Routing is shown only by the
+// injection control on #987, not assumed. It is deliberately independent of the
 // outbound path: it never calls POST /api/send, so an outbound fault cannot turn it red
 // and a broken MX or Email Routing rule cannot hide behind a working send (threat model
 // TM-PN1203-ERNST C2).
@@ -26,15 +26,13 @@
 //   POSTERN_CANARY_BASE_URL     https://<worker origin>
 //   POSTERN_CANARY_READ_TOKEN   token of a runtime identity: scopes ["read"], one address
 //   POSTERN_CANARY_TO           that one address (the canary mailbox)
-//   POSTERN_CANARY_CF_ACCOUNT_ID  the Cloudflare account that sends the probe
-//   POSTERN_CANARY_CF_TOKEN       a token scoped to Email Sending on ONE sender zone, nothing else
-//   POSTERN_CANARY_FROM           the probe From, an address on that sender zone. The zone is
-//                                 NOT the canary's mail domain and NOT the outbound smoke's
-//                                 From domain, and is not in TRUSTED_SENDER_DOMAINS.
-// The probe goes out through the Cloudflare Email Sending REST API (no postern code in the
-// path). If that provider is down the canary shares only the provider, which gives a false
-// RED, never a false GREEN. Whether the probe really crosses public MX into Email Routing
-// is what the injected-failure control proves; it is not assumed.
+//   POSTERN_CANARY_SENDER_URL     the canary-sender Worker's POST /send URL (inbound/canary-sender)
+//   POSTERN_CANARY_SENDER_SECRET  its bearer secret. The Worker's send_email binding is locked to
+//                                 the canary address and one From on a separate zone, so this
+//                                 secret can only mail the canary. There is NO Cloudflare token
+//                                 in CI: the Email Sending API permission is account-wide.
+// If the sender or Cloudflare Email Sending is down the canary shares only that provider,
+// which gives a false RED, never a false GREEN.
 // Optional: POSTERN_CANARY_TIMEOUT_MS (default 240000), POSTERN_CANARY_POLL_MS (10000).
 
 import { randomBytes } from "node:crypto";
@@ -47,9 +45,8 @@ export const REQUIRED_ENV = [
   "POSTERN_CANARY_BASE_URL",
   "POSTERN_CANARY_READ_TOKEN",
   "POSTERN_CANARY_TO",
-  "POSTERN_CANARY_CF_ACCOUNT_ID",
-  "POSTERN_CANARY_CF_TOKEN",
-  "POSTERN_CANARY_FROM",
+  "POSTERN_CANARY_SENDER_URL",
+  "POSTERN_CANARY_SENDER_SECRET",
 ];
 
 /** Names of the required variables that are unset or empty. Names only, never values. */
@@ -105,23 +102,10 @@ export function findProbe(items, nonce, runStartMs) {
   return { ok: false, reason: sawStale ? "stale" : sawOutbound ? "wrong-direction" : "no-row" };
 }
 
-/** The Email Sending REST request body. Fixed text; nothing from the environment but the addresses. */
-export function sendBody({ from, to, nonce }) {
-  return {
-    from: { address: from, name: "Postern canary" },
-    to,
-    subject: subjectFor(nonce),
-    text: "Postern inbound canary probe. Safe to delete.",
-  };
-}
-
-/** Pure reading of an Email Sending response: ok only on HTTP 200, success true, and no permanent bounce. */
-export function readSendResponse(status, json) {
-  const r = json && typeof json === "object" ? json.result ?? {} : {};
-  const count = (k) => (Array.isArray(r[k]) ? r[k].length : 0);
-  const counts = { delivered: count("delivered"), queued: count("queued"), bounced: count("permanent_bounces") };
-  const ok = status === 200 && json?.success === true && counts.bounced === 0 && counts.delivered + counts.queued > 0;
-  return { ok, status, counts };
+/** Pure reading of the sender Worker's answer: ok only on HTTP 200 with {"ok": true}. */
+export function readSenderResponse(status, json) {
+  const ok = status === 200 && !!json && typeof json === "object" && json.ok === true;
+  return { ok, status };
 }
 
 function log(line) { console.log(line); }
@@ -139,18 +123,18 @@ async function get(base, path, token) {
 async function sendProbe(env, nonce) {
   let res;
   try {
-    res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.POSTERN_CANARY_CF_ACCOUNT_ID)}/email/sending/send`, {
+    res = await fetch(env.POSTERN_CANARY_SENDER_URL, {
       method: "POST",
-      headers: { authorization: `Bearer ${env.POSTERN_CANARY_CF_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify(sendBody({ from: env.POSTERN_CANARY_FROM, to: env.POSTERN_CANARY_TO, nonce })),
+      headers: { authorization: `Bearer ${env.POSTERN_CANARY_SENDER_SECRET}`, "content-type": "application/json" },
+      body: JSON.stringify({ nonce }),
       signal: AbortSignal.timeout(30000),
     });
   } catch {
-    return { ok: false, status: 0, counts: { delivered: 0, queued: 0, bounced: 0 } };
+    return { ok: false, status: 0 };
   }
   let json = null;
   try { json = await res.json(); } catch { /* never printed */ }
-  return readSendResponse(res.status, json);
+  return readSenderResponse(res.status, json);
 }
 
 export async function run(env = process.env, io = { get, sendProbe, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), now: Date.now }) {
@@ -180,7 +164,7 @@ export async function run(env = process.env, io = { get, sendProbe, sleep: (ms) 
   const nonce = makeNonce();
   log(`canary nonce=${nonceTag(nonce)}`);
   const sent = await io.sendProbe(env, nonce);
-  log(`send status=${sent.status} delivered=${sent.counts.delivered} queued=${sent.counts.queued} bounced=${sent.counts.bounced}`);
+  log(`send status=${sent.status} ok=${sent.ok}`);
   if (!sent.ok) { log("canary RED: the external probe could not be handed to the sender"); return 1; }
 
   const t0 = io.now();

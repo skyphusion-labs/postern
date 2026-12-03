@@ -179,10 +179,10 @@ word in the subject, so old mail can satisfy it. Use the scheduled canary below.
 
 #### 4.3.1 Inbound MX canary (`inbound-canary.yml`, `inbound/scripts/canary.mjs`)
 
-It answers one question: does mail sent by **Cloudflare Email Sending from a separate zone**
-(which may be in the same Cloudflare account as the worker) still reach the worker and get
-stored? Whether the probe really crosses public MX into Email Routing is not assumed; only the
-injection control (the steps are on #987) shows it. It never calls `/api/send`, so
+It answers one question: does mail sent by the repo's **canary-sender Worker** (Cloudflare Email
+Sending, from a separate zone, to the canary address only) still reach the worker and get stored?
+Whether the probe really crosses public MX into Email Routing is not assumed; only the injection
+control (the steps are on #987) shows it. It never calls `/api/send`, so
 an outbound fault does not turn it red and a broken MX or Email Routing rule cannot hide
 behind a working send.
 
@@ -197,8 +197,8 @@ Each run (every 30 minutes):
    the Environment: a worker older than the flag answers 201 and drops it. This check runs on every
    run, so a later rollback of the worker is a red canary, never a quietly estate-wide token.
 2. Takes the run start from the worker's own `Date` header (no runner clock skew).
-3. Sends one probe through the Cloudflare Email Sending REST API from a zone that is not the
-   canary's mail domain (no postern code in the path), subject `postern-canary <32 hex chars from 16 random bytes>`.
+3. Asks the canary-sender Worker (`inbound/canary-sender`, see below; no postern code in the
+   path) to send one probe with subject `postern-canary <32 hex chars from 16 random bytes>`.
 4. Polls `GET /api/messages?direction=inbound` for up to 4 minutes for a row whose subject
    equals that exact string, whose direction is `inbound`, and whose server `receivedAt` is
    later than the run start. Old mail, a partial match or an outbound row never passes.
@@ -211,13 +211,31 @@ secrets are the wrong place):
 | `POSTERN_CANARY_BASE_URL` | the worker origin |
 | `POSTERN_CANARY_TO` | a dedicated address on your domain that Email Routing delivers to the worker |
 | `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` and `ownRead:true` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
-| `POSTERN_CANARY_CF_ACCOUNT_ID`, `POSTERN_CANARY_CF_TOKEN` | the Cloudflare account that sends, and a token scoped to Email Sending on one sender zone |
-| `POSTERN_CANARY_FROM` | an address on that sender zone. The zone must not be the canary's mail domain, must not be the outbound smoke's From domain, and must not be in `TRUSTED_SENDER_DOMAINS` |
+| `POSTERN_CANARY_SENDER_URL`, `POSTERN_CANARY_SENDER_SECRET` | the canary-sender Worker's `POST /send` URL and its bearer secret. There is no Cloudflare token in CI |
+
+The canary sender (`inbound/canary-sender/`) is a tiny Worker deployed by hand, once. Why a Worker
+and not the Email Sending API: that API permission is account-wide, so a token for it could send as
+every zone enabled for sending, and such a secret in CI would be a spoofing credential. The Worker's
+`send_email` binding is locked (`destination_address` is the canary address, `allowed_sender_addresses`
+is one address on `posterntesting.com`), so a stolen `POSTERN_CANARY_SENDER_SECRET` can only mail the
+canary. Its one route takes only the run nonce (32 lowercase hex), builds the whole message itself, and
+answers a status and a boolean, never an echo. Deploy:
+
+```
+cd inbound/canary-sender
+# 1. in a LOCAL edit of wrangler.jsonc, replace the placeholder canary address in BOTH
+#    destination_address and vars.CANARY_TO (they must be the same single address)
+# 2. Email Sending must be enabled on posterntesting.com (npx wrangler email sending list)
+CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler deploy
+printf %s "$SECRET" | CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put CANARY_SENDER_SECRET
+# 3. put the Worker URL (https://postern-canary-sender.<subdomain>.workers.dev/send) and the same
+#    secret in the inbound-canary Environment as POSTERN_CANARY_SENDER_URL / _SECRET
+```
 
 Properties and limits, stated plainly:
 
 - **A missing secret is red**, not a skip, on the home repository.
-- **No delete token and no Email Routing token; one Cloudflare token that can only send.** Probe rows pile up in the canary mailbox; remove
+- **No Cloudflare token, no delete token, no Email Routing token in CI.** Probe rows pile up in the canary mailbox; remove
   them with `node inbound/scripts/smoke-debris-sweep.mjs --delete --yes` (a delete-scoped
   token, run by you). It matches only `postern-canary ` plus 32 lowercase hex characters.
 - **The log prints status codes, counts and the first 8 characters of the nonce.** No address,

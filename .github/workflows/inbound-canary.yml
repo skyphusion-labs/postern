@@ -2,8 +2,8 @@ name: inbound-canary
 
 # Scheduled inbound MX canary (#987, section 4 of #980; threat model TM-PN1203-ERNST C1-C4).
 #
-# It answers ONE question: does mail sent by Cloudflare Email Sending from a separate zone
-# (posterntesting.com, in the same Cloudflare account as the worker) reach the worker and get
+# It answers ONE question: does mail sent by the canary-sender Worker (Cloudflare Email Sending
+# from posterntesting.com, to the canary address only) reach the postern worker and get
 # stored? Whether the probe truly crosses public MX into Email Routing is NOT assumed: only
 # the injection control on #987 shows it. It never calls /api/send, so it is
 # independent of the outbound smoke (smoke-staging.yml): an outbound fault does not turn it
@@ -16,13 +16,13 @@ name: inbound-canary
 #                              bound to the ONE canary address. No send, organize or delete. The canary
 #                              refuses to run (red) if /api/whoami says otherwise.
 #   POSTERN_CANARY_TO          that canary address
-#   POSTERN_CANARY_CF_ACCOUNT_ID, POSTERN_CANARY_CF_TOKEN   Cloudflare Email Sending, token
-#                              scoped to Email Sending on ONE sender zone
-#   POSTERN_CANARY_FROM        the probe's From, an address on that sender zone, which is
-#                              NOT the canary's mail domain, NOT the outbound smoke's From
-#                              domain and NOT in TRUSTED_SENDER_DOMAINS
-# The one Cloudflare credential here only sends. Nothing with Email Routing write, and no
-# delete token, is used.
+#   POSTERN_CANARY_SENDER_URL, POSTERN_CANARY_SENDER_SECRET   the canary-sender Worker
+#                              (inbound/canary-sender) and its bearer secret. Its send_email
+#                              binding can mail ONLY the canary address, from ONE address on a
+#                              zone that is NOT the canary's mail domain, NOT the outbound
+#                              smoke's From domain and NOT in TRUSTED_SENDER_DOMAINS.
+# There is NO Cloudflare token in CI (Email Sending write is account-wide, so a token for it
+# could send as every enabled zone). Nothing with Email Routing write, and no delete token.
 #
 # A missing secret is RED on the home repository, never a skip (C1). Forks skip because
 # they have no such Environment.
@@ -63,7 +63,6 @@ jobs:
           POSTERN_CANARY_BASE_URL: ${{ secrets.POSTERN_CANARY_BASE_URL }}
           POSTERN_CANARY_READ_TOKEN: ${{ secrets.POSTERN_CANARY_READ_TOKEN }}
           POSTERN_CANARY_TO: ${{ secrets.POSTERN_CANARY_TO }}
-          POSTERN_CANARY_CF_ACCOUNT_ID: ${{ secrets.POSTERN_CANARY_CF_ACCOUNT_ID }}
-          POSTERN_CANARY_CF_TOKEN: ${{ secrets.POSTERN_CANARY_CF_TOKEN }}
-          POSTERN_CANARY_FROM: ${{ secrets.POSTERN_CANARY_FROM }}
+          POSTERN_CANARY_SENDER_URL: ${{ secrets.POSTERN_CANARY_SENDER_URL }}
+          POSTERN_CANARY_SENDER_SECRET: ${{ secrets.POSTERN_CANARY_SENDER_SECRET }}
         run: node scripts/canary.mjs
