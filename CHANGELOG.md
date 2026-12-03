@@ -13,6 +13,8 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- **Restore drill and backup coverage (#987).** The documented D1 export named 10 of the 20 tables; it is now generated from `inbound/scripts/backup-tables.mjs` and a CI test fails when `schema.sql` gains an unclassified table. The restore steps clear the seeded `principals` rows, restore the AUTOINCREMENT high-water marks (a `--table` export does not carry `sqlite_sequence`; measured: a restore reused a deleted message's IMAP UID) and require a UIDVALIDITY bump. `inbound/scripts/restore-drill.mjs` proves a restore on throwaway `drill` resources. `inbound/scripts/restore-load.mjs` rewrites export rows over D1's 100 KB statement limit into chunked statements (a real export has them, and loading it directly failed with SQLITE_TOOBIG on the live drill). OPERATIONS.md gains what a restore revives (revoked credentials, old passwords), fresh-install vs upgraded agent read access, and the shared human login.
+
 ## v1.19.0
 
 MINOR (2026-12-03). A caller can now recover the outcome of a send (#986), and an agent
