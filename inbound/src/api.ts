@@ -14,7 +14,7 @@
 
 import PostalMime from "postal-mime";
 import * as store from "./store";
-import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, singleFromAddress, type ParsedInbound } from "./ingest";
+import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, singleFromAddress, strictFromAddress, type ParsedInbound } from "./ingest";
 import { toArrayBuffer } from "./headers";
 import {
   send,
@@ -2185,13 +2185,14 @@ async function handleImapImport(
   const header = (name: string): string =>
     parsed.headers.find((h) => h.key.toLowerCase() === name)?.value ?? "";
   const from = header("from").trim();
-  // Import accepts only the caller's own From: one mailbox, whose address is the identity.
-  // A From that is not exactly one mailbox (two addresses, a group, a comment or quoted
-  // string around a second address, a control character) is a 400, not a guess.
-  const fromAddress = singleFromAddress(from);
+  // Sent import accepts only a strictly shaped From that is the caller's own address. Strict:
+  // a bare local@domain, or an optional display name and exactly one <local@domain>, nothing
+  // after it. Anything else is a 400, so every reader of the stored From reads the same address.
+  let fromAddress = singleFromAddress(from);
   if (folder === "sent") {
-    if (/[\u0000-\u001f\u007f]/.test(from) || fromAddress === null) {
-      throw new MailboxError("E_VALIDATION_ERROR", "Sent APPEND From must be one mailbox");
+    fromAddress = strictFromAddress(from);
+    if (fromAddress === null || store.bareFromLower(from) !== fromAddress) {
+      throw new MailboxError("E_VALIDATION_ERROR", "Sent APPEND From must be a plain mailbox address");
     }
   }
   const outbound = folder === "sent" || fromAddress === identity;

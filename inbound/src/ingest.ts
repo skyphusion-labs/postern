@@ -395,6 +395,51 @@ export function singleFromAddress(from: string): string | null {
   return /^[^\s@<>,;:"()[\]]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(addr) ? addr : null;
 }
 
+const ATEXT = "A-Za-z0-9!#$%&'*+/=?^_`{|}~-";
+const STRICT_ADDR = new RegExp("^[" + ATEXT + "]+(?:\\.[" + ATEXT + "]+)*@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+$");
+// A display atom: no control character, space, NBSP, or RFC 5322 special other than ".".
+const STRICT_ATOM = /^[^\u0000-\u0020\u007f\u00a0()<>[\]:;@\\,"]+$/;
+// One quoted string: no control character, no angle bracket, backslash escapes honoured.
+const STRICT_QUOTED = /^"(?:[^"\\\u0000-\u001f\u007f<>]|\\[^\u0000-\u001f\u007f])*"$/;
+
+/**
+ * The address of a STRICTLY shaped From, else null. Strict means exactly one of:
+ *  - a bare `local@domain`, or
+ *  - an optional display name (plain atoms separated by single spaces, OR one well-formed
+ *    quoted string with no angle bracket inside) followed by exactly one `<local@domain>`,
+ *    with nothing after the closing bracket.
+ * No comment, group, semicolon, route, control character or second bracket pair. The Sent
+ * import accepts only this shape, so every reader of the stored From (bareFromLower, the SQL
+ * twin, postal-mime) reads the same one address. Linear; the address is lower-cased.
+ */
+export function strictFromAddress(from: string): string | null {
+  if (from.length === 0 || from.length > MAX_FROM_LENGTH) return null;
+  let addr: string;
+  if (!from.endsWith(">")) {
+    addr = from;
+  } else {
+    const lt = from.lastIndexOf("<");
+    if (lt < 0) return null;
+    addr = from.slice(lt + 1, -1);
+    let name = from.slice(0, lt);
+    if (name.length > 0) {
+      if (!name.endsWith(" ")) {
+        if (!name.endsWith('"')) return null; // an atom directly against the bracket is not strict
+      } else {
+        name = name.slice(0, -1);
+      }
+      if (name.startsWith('"')) {
+        if (!STRICT_QUOTED.test(name)) return null;
+      } else {
+        if (name.length === 0) return null;
+        for (const atom of name.split(" ")) if (!STRICT_ATOM.test(atom)) return null;
+      }
+    }
+  }
+  if (!STRICT_ADDR.test(addr)) return null;
+  return addr.replace(/[A-Z]+/g, (c) => c.toLowerCase());
+}
+
 /** An authenticated domain aligns with the From domain when they are equal or one is a
  *  subdomain of the other. Each relation needs DNS control under the From domain or
  *  under a parent that holds it, so no public suffix list is needed. Siblings
