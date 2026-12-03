@@ -26,6 +26,7 @@
 // delegation grants (#740 S1) through ./adminkit.
 
 import { agentCredentialAgrees, mirrorAgent, recordReadMiss } from "./principalmirror";
+import { ROUTE_TABLE } from "./routes";
 import type { BoundIdentity, IdentityCap } from "./sendidentity";
 import { sha256Hex } from "./sendidentity";
 import { displayNameProblem } from "./smtpcreds";
@@ -75,6 +76,25 @@ export const IDENTITY_ID_RE = /^idn_[0-9a-f]{24}$/;
 /** A fresh token: a recognisable prefix (so secret scanners can match it) plus 256 bits. */
 export function generateToken(): string {
   return TOKEN_PREFIX + b64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/**
+ * The own-address-only read flag (#987) is stored as one extra string in the scopes
+ * column, so it needs no migration and the principal mirror copies it verbatim. It is
+ * NOT a capability: parseCaps drops it, and it can only be set through the mint body field
+ * `ownRead`, never by naming it in `scopes`. A worker that predates it ignores the string
+ * (reads revert to the AGENT_READ_SCOPE default), which is the one rollback caveat.
+ */
+export const OWN_READ_MARK = "read:own";
+
+/** Does a stored scopes column carry the own-address-only mark? */
+function parseOwnRead(raw: unknown): boolean {
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return Array.isArray(parsed) && parsed.includes(OWN_READ_MARK);
+  } catch {
+    return false;
+  }
 }
 
 /** Parse a stored scopes column. Unknown strings are dropped, so a bad row can only narrow. */
@@ -142,6 +162,7 @@ export async function resolveRuntimeIdentity(env: Env, token: string, allowedDom
   if (caps.length === 0) return null;
   const identity: BoundIdentity = { from };
   if (row.display_name) identity.displayName = row.display_name;
+  if (parseOwnRead(row.scopes)) identity.ownRead = true;
   return { id: row.id, identity, caps };
 }
 
@@ -168,6 +189,28 @@ function requestedCaps(body: Record<string, unknown>): IdentityCap[] {
   return out;
 }
 
+/** The fields mint accepts: exactly the route table's list for this route. Any other field is
+ *  a 400 (ernst B1): mint used to ignore unknown fields, so a misspelt `ownRead` answered 201
+ *  and minted a credential that reads the whole estate. */
+const MINT_FIELDS: readonly string[] = ROUTE_TABLE.find((r) => r.id === "admin-identities-mint")?.body ?? [];
+
+function refuseUnknownFields(body: Record<string, unknown>): void {
+  for (const k of Object.keys(body)) {
+    if (!MINT_FIELDS.includes(k)) {
+      throw new AdminError(400, "E_VALIDATION_ERROR", `unknown field ${JSON.stringify(k)}: mint accepts only ${MINT_FIELDS.join(", ")}`, k);
+    }
+  }
+}
+
+/** The mint field `ownRead`: absent or false is off, true is on, anything else is a 400. */
+function requestedOwnRead(body: Record<string, unknown>, caps: IdentityCap[]): boolean {
+  const v = body.ownRead;
+  if (v === undefined || v === false) return false;
+  if (v !== true) throw new AdminError(400, "E_VALIDATION_ERROR", "ownRead must be true or false", "ownRead");
+  if (!caps.includes("read")) throw new AdminError(400, "E_VALIDATION_ERROR", "ownRead only applies to an identity with the read scope", "ownRead");
+  return true;
+}
+
 function displayName(body: Record<string, unknown>): string | null {
   const v = body.displayName;
   if (v === undefined || v === null) return null;
@@ -192,6 +235,7 @@ function project(row: IdentityRow) {
     displayName: row.display_name,
     label: row.label,
     scopes: parseCaps(row.scopes),
+    ...(parseOwnRead(row.scopes) ? { ownRead: true } : {}),
     createdAt: row.created_at,
     revokedAt: row.revoked_at,
   };
@@ -201,8 +245,10 @@ function project(row: IdentityRow) {
 
 async function mint(request: Request, env: Env, actor: AuditActor): Promise<Response> {
   const body = await readBody(request);
+  refuseUnknownFields(body);
   const domain = requireDomain(env);
   const caps = requestedCaps(body);
+  const ownRead = requestedOwnRead(body, caps);
   const name = displayName(body);
   const label = optLine(body, "label", LABEL_MAX);
   const raw = body.from;
@@ -219,13 +265,13 @@ async function mint(request: Request, env: Env, actor: AuditActor): Promise<Resp
   const insert = env.DB.prepare(
     "INSERT INTO agent_identities (id, token_hash, from_addr, display_name, label, scopes, created_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?)",
-  ).bind(id, tokenHash, from, name, label, JSON.stringify(caps), now);
+  ).bind(id, tokenHash, from, name, label, JSON.stringify(ownRead ? [...caps, OWN_READ_MARK] : caps), now);
   const audit = auditStatement(env, now, {
     action: "identity.mint",
     targetKind: "identity",
     targetId: id,
     outcome: "ok",
-    detail: { from, scopes: caps },
+    detail: ownRead ? { from, scopes: caps, ownRead: true } : { from, scopes: caps },
   }, undefined, actor);
   await env.DB.batch([insert, audit, ...mirrorAgent(env, id)]); // #854 M2: dual-write
   return json(
@@ -237,6 +283,7 @@ async function mint(request: Request, env: Env, actor: AuditActor): Promise<Resp
       displayName: name,
       label,
       scopes: caps,
+      ...(ownRead ? { ownRead: true } : {}),
       createdAt: now,
       note: "the token is shown once and cannot be retrieved again; only its hash is stored",
     },

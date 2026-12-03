@@ -9,11 +9,13 @@ describe("R3 backup table coverage", () => {
   it("every table schema.sql creates is classified exactly once", () => {
     expect(bt.coverageProblems(schema)).toEqual([]);
   });
-  it("reads all 20 tables (19 base + the FTS virtual table), so the parser is not silently narrow", () => {
+  it("reads all 21 tables (20 base + the FTS virtual table), so the parser is not silently narrow", () => {
     const t: string[] = bt.schemaTables(schema);
-    expect(t.length).toBe(20);
+    expect(t.length).toBe(21);
+    expect(t).toContain("send_records");
     expect(t).toContain("messages_fts");
     expect(t).toContain("principal_read_misses");
+    expect(bt.INCLUDE).toContain("send_records");
   });
   it("CONTROL: a new table in schema.sql that is in neither list FAILS the check", () => {
     const grown = schema + "\nCREATE TABLE IF NOT EXISTS brand_new_table (id INTEGER PRIMARY KEY);\n";

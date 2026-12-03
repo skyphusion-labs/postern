@@ -110,7 +110,7 @@ const DRAFT_FIELDS = [
 ];
 const SEND_FIELDS = [
   "to", "cc", "bcc", "from", "replyTo", "subject", "text", "html", "headers",
-  "attachments", "forwardMessageId",
+  "attachments", "forwardMessageId", "idempotencyKey",
 ];
 
 export const ROUTE_TABLE: readonly RouteSpec[] = [
@@ -145,12 +145,15 @@ export const ROUTE_TABLE: readonly RouteSpec[] = [
   // --- write: send / reply ---
   { id: "send", method: "POST", path: "/api/send", match: "exact", scope: "send", auth: "bearer",
     body: SEND_FIELDS,
-    note: "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected" },
+    note: "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected; idempotencyKey (#986) makes a retry reconcile to ONE send record, 409 on a pending, unknown or changed request, never a second dispatch" },
   { id: "send-alias", method: "POST", path: "/send", match: "exact", scope: "send", auth: "bearer",
     body: SEND_FIELDS, note: "back-compat alias of /api/send: the same handler, so deliberately the same list" },
   { id: "reply", method: "POST", path: "/api/reply", match: "exact", scope: "send", auth: "bearer",
-    body: ["messageId", "cc", "bcc", "from", "text", "html", "mode", "quoteOriginal", "attachments"],
+    body: ["messageId", "cc", "bcc", "from", "text", "html", "mode", "quoteOriginal", "attachments", "idempotencyKey"],
     note: "mode reply|replyAll derives the original recipients server-side (#363)" },
+  { id: "send-record", method: "GET", path: "/api/sends", match: "prefix", scope: "send", auth: "bearer",
+    requireSeparator: true, template: "/api/sends/{sendId}",
+    note: "#986: one durable send record (pending|accepted|failed|unknown), by the sendId a send, reply or draft send answered with. Owner-only: another credential's id, an unknown id and a malformed one are the SAME 404. No list. Holds no address, subject or body" },
 
   // --- read-state + placement: `organize`-scoped (#685) ---
   // These three CHANGE stored state: read state, flags, and which folder a message sits
@@ -219,8 +222,8 @@ export const ROUTE_TABLE: readonly RouteSpec[] = [
     auth: "bearer", query: ["limit", "cursor", "includeRevoked"],
     note: "runtime agent identities (#801): one keyset page ordered by createdAt; never carries a token or its hash; active only unless includeRevoked=1. Audited (identity.list)" },
   { id: "admin-identities-mint", method: "POST", path: "/api/admin/identities", match: "exact", scope: "admin",
-    auth: "bearer", body: ["from", "scopes", "displayName", "label"],
-    note: "scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)" },
+    auth: "bearer", body: ["from", "scopes", "displayName", "label", "ownRead"],
+    note: "ownRead:true (needs the read scope) keeps its reads on its own address even under an unset or estate AGENT_READ_SCOPE (#987); scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)" },
   { id: "admin-identity-revoke", method: "DELETE", path: "/api/admin/identities/", match: "prefix", scope: "admin",
     auth: "bearer", requireChild: true, template: "/api/admin/identities/{id}",
     note: "the next request with its token is 401; no deploy. Idempotent; the row is kept with revokedAt and its id is never reused. Audited (identity.revoke)" },

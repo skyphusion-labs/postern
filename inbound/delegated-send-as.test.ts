@@ -81,7 +81,10 @@ const SENDS: Record<string, { op: string; run: (s: S, token: string, from: strin
   "send-alias": { op: "send", run: (s, t, from) => s.call("POST", "/send", t, { to: "friend@example.net", from, subject: "s", text: "t" }) },
   reply: { op: "reply", run: (s, t, from) => s.call("POST", "/api/reply", t, { messageId: AGENT_MSG, from, text: "re" }) },
 };
-const NOT_SEND_AS: Record<string, string> = { drafts: "takes no caller from: a draft send goes out as the identity" };
+const NOT_SEND_AS: Record<string, string> = {
+  drafts: "takes no caller from: a draft send goes out as the identity",
+  "send-record": "#986: reads the caller's own send record; sends nothing",
+};
 
 afterEach(() => vi.unstubAllGlobals());
 

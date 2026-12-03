@@ -71,7 +71,9 @@ reindex; it is still derivable, so dropping it from the list is harmless.
 
 Everything else in `schema.sql` is exported, including `agent_identities`, `audit_log`,
 `delegation_grants`, `delegation_exclusions` (the human-only thread marks),
-`principals`, `credentials` and `principal_addresses`. Older versions of this guide
+`principals`, `credentials`, `principal_addresses` and `send_records` (the send idempotency
+ledger: without it a client retry that reuses an Idempotency-Key after a restore would send
+the mail again; it holds no address, subject or body). Older versions of this guide
 named 10 of the tables and a restore from that list dropped all of these.
 
 ### 2.2 Time Travel (point-in-time, in place)

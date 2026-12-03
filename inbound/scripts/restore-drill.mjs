@@ -383,6 +383,7 @@ async function cmdRehearseSeed(d) {
     "DELETE FROM messages WHERE message_id='m3';",
     "INSERT INTO attachments(message_id, filename, mime, size, r2_key, created_at) VALUES ('m1','a.bin','application/octet-stream',16,'rehearsal/att-1','t');",
     "INSERT INTO agent_identities(id, token_hash, from_addr, scopes, created_at) VALUES ('idn_x','h','a@example.com','[\"read\"]','t');",
+    "INSERT INTO send_records(id, cred, owner, fingerprint, message_id, state, recipient_count, created_at, updated_at) VALUES ('sr_1','c','o','fp','mid','accepted',1,'t','t');",
     "INSERT INTO audit_log(at, actor_kind, action, outcome) VALUES ('t','operator','identity.mint','ok'),('t','operator','identity.list','ok');",
     "INSERT INTO delegation_grants(id, grantee_id, address, powers, created_by, created_at) VALUES ('g1','idn_x','b@example.com','[\"read\"]','op','t');",
     "INSERT INTO mailbox_uid_counter(folder, next_uid, uidvalidity) VALUES ('drafts', 5, 1);",

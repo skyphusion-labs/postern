@@ -31,6 +31,11 @@ export const INCLUDE = [
   "principals",
   "credentials",
   "principal_addresses",
+  // #986 send record: the idempotency ledger of sends. INCLUDED because dropping it makes a
+  // client retry that reuses an Idempotency-Key after a restore send the mail AGAIN. It holds
+  // no address, subject or body (counts, states, hashes, ids), so keeping it costs no privacy.
+  // A restore revives records of the last backup window, which is the intended dedupe.
+  "send_records",
 ];
 
 /** Tables NOT exported, each with the reason. */

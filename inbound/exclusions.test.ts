@@ -195,6 +195,7 @@ const NOT_OWNER_MAIL: Record<string, string> = {
   mobileconfig: "a setup profile for the bound identity; carries no mail",
   "message-delete": "no agent holds delete (RUNTIME_CAPS is read, send, organize); the route is guarded anyway",
   "send-alias": "the same handler as send, by the same if-arm",
+  "send-record": "#986: the caller's OWN send record (ids, state, counts); no address, subject or body, owner-only",
 };
 // Which probes cover which route row.
 const COVERS: Record<string, string[]> = {

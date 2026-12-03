@@ -58,9 +58,10 @@
         "html",
         "headers",
         "attachments",
-        "forwardMessageId"
+        "forwardMessageId",
+        "idempotencyKey"
       ],
-      "note": "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected"
+      "note": "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected; idempotencyKey (#986) makes a retry reconcile to ONE send record, 409 on a pending, unknown or changed request, never a second dispatch"
     },
     "send-alias": {
       "body": [
@@ -74,7 +75,8 @@
         "html",
         "headers",
         "attachments",
-        "forwardMessageId"
+        "forwardMessageId",
+        "idempotencyKey"
       ],
       "note": "back-compat alias of /api/send: the same handler, so deliberately the same list"
     },
@@ -88,7 +90,8 @@
         "html",
         "mode",
         "quoteOriginal",
-        "attachments"
+        "attachments",
+        "idempotencyKey"
       ],
       "note": "mode reply|replyAll derives the original recipients server-side (#363)"
     },
@@ -209,9 +212,10 @@
         "from",
         "scopes",
         "displayName",
-        "label"
+        "label",
+        "ownRead"
       ],
-      "note": "scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)"
+      "note": "ownRead:true (needs the read scope) keeps its reads on its own address even under an unset or estate AGENT_READ_SCOPE (#987); scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)"
     },
     "admin-delegations-list": {
       "query": [

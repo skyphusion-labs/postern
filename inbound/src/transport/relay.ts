@@ -11,10 +11,15 @@ import { headerNameProblem } from "../headernames";
 // retryable -> 502). Kept aligned with the standalone worker's E_* vocabulary.
 class RelayError extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
+  /** #986: true when the relay refused BEFORE it accepted anything (a 401 on our token), so
+   *  the send record may call it `failed` rather than `unknown` although the code is the
+   *  generic E_INTERNAL_SERVER_ERROR. */
+  readonly refusedBeforeAcceptance: boolean;
+  constructor(code: string, message: string, refusedBeforeAcceptance = false) {
     super(message);
     this.name = "RelayError";
     this.code = code;
+    this.refusedBeforeAcceptance = refusedBeforeAcceptance;
   }
 }
 
@@ -79,7 +84,7 @@ export class RelayTransport implements Transport {
     //   502 (or 5xx) -> upstream SMTP send failed; retryable
     const detail = await relayErrorDetail(res);
     if (res.status === 401) {
-      throw new RelayError("E_INTERNAL_SERVER_ERROR", `relay rejected the transport token (401): ${detail}`);
+      throw new RelayError("E_INTERNAL_SERVER_ERROR", `relay rejected the transport token (401): ${detail}`, true);
     }
     if (res.status === 413) {
       throw new RelayError("E_PAYLOAD_TOO_LARGE", `relay rejected an oversized message (413): ${detail}`);
@@ -87,7 +92,13 @@ export class RelayTransport implements Transport {
     if (res.status >= 500) {
       throw new RelayError("E_DELIVERY_FAILED", `relay upstream send failed (${res.status}): ${detail}`);
     }
-    throw new RelayError("E_VALIDATION_ERROR", `relay rejected the message (${res.status}): ${detail}`);
+    if (res.status === 400) {
+      throw new RelayError("E_VALIDATION_ERROR", `relay rejected the message (${res.status}): ${detail}`);
+    }
+    // Any other 4xx (403, 404, 408, 409, 429, ...) may come from an intermediary in front of
+    // the relay, so it does NOT prove the relay refused before accepting. The send record
+    // reads E_DELIVERY_FAILED as unknown, never as a certain refusal (#986).
+    throw new RelayError("E_DELIVERY_FAILED", `relay answered ${res.status}: ${detail}`);
   }
 }
 
