@@ -13,6 +13,26 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.20.0
+
+MINOR (2026-12-03). A recipient's view of a sent copy now shows only what that recipient was
+sent, on the API and on the IMAP door. Postern gains an inbound MX canary and a tested restore
+path (#987).
+
+**Upgrade.**
+
+- No migration. No new binding, var or secret on the inbound Worker.
+- **The IMAP door image changes** (`imap/posternimap/mailbox.py`): a per_account door roll picks
+  up the recipient view. Door images roll on this tag.
+- **API views change for non-senders.** A To or Cc recipient (or a bound read token) reading a
+  sent copy gets no `bcc` field, no other Bcc address in `deliveredTo`, and a `projectedSize`
+  without the Bcc line. The sender and estate readers see the row as stored.
+- **The canary is opt-in.** It needs the sender Worker deployed once and five secrets in a
+  main-only `inbound-canary` Environment (OPERATIONS.md section 4.3.1). With no secrets it is red
+  on the home repository only.
+- **Restores:** use the generated backup list and the chunked loader (OPERATIONS.md). A plain
+  `d1 export` of a mailbox with large messages cannot be re-imported as is.
+
 - **Recipient view of a sent copy (postern#994).** A recipient of a same-domain sent copy reads it as the mail they were sent: no `bcc` field, no other Bcc address in `deliveredTo`, and `to=` and `q=` match what that view shows, on list, search (fts, substr, semantic and hybrid), get and thread. The size follows the view: `projectedSize` and IMAP `RFC822.SIZE` equal the octets served, so a view without the Bcc line is smaller by that line. IMAP `SEARCH TEXT` is the header matches (Bcc excluded) plus a BODY search, so a body match is never dropped.
 - **Inbound MX canary (#987).** A scheduled `inbound-canary` workflow has the `inbound/canary-sender` Worker send one probe (its `send_email` binding is locked to the canary address and one sender on a separate zone, and CI holds no Cloudflare token; the MX crossing is shown by the injection control, not assumed) and fails unless a row with the exact per-run nonce subject arrives, inbound, with a server `receivedAt` after the run start. The reader must be a read-only identity bound to one address, checked by `GET /api/whoami` before anything is sent. A missing secret is red. See OPERATIONS.md 4.3.1.
 - **Log hygiene (#987).** `inbound/smoke.mjs` `fail()` prints status and counts only, never response fields, into the public Actions log.
