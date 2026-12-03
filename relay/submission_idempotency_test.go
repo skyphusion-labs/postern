@@ -331,3 +331,52 @@ func TestMapSendError_KeyedConflicts(t *testing.T) {
 		t.Error("an unparseable 409 must still be a fixed permanent reply")
 	}
 }
+
+func TestMapSendError_NoWorkerBodyReachesTheReply(t *testing.T) {
+	const id = "snd_0123456789abcdef0123456789abcdef"
+	for _, status := range []int{400, 404, 422} {
+		body := `{"ok":false,"error":"E_VALIDATION_ERROR","message":"to is required ` + id + `","sendId":"` + id + `","extra":{"x":1}}`
+		err := mapSendError(SendPayload{From: sharedFrom}, &sendError{status: status, msg: body})
+		if smtpCode(err) != 550 {
+			t.Errorf("%d -> %d, want 550", status, smtpCode(err))
+		}
+		if strings.Contains(err.Error(), "snd_") || strings.Contains(err.Error(), "{") || strings.Contains(err.Error(), "sendId") {
+			t.Errorf("%d: the raw Worker body reached the reply: %v", status, err)
+		}
+		if !strings.Contains(err.Error(), "to is required") {
+			t.Errorf("%d: the Worker's message field should still reach the client: %v", status, err)
+		}
+	}
+	// A body that is not JSON, or has no message, never echoes either.
+	for _, raw := range []string{"<html>blocked</html>", `{"sendId":"` + id + `"}`, ""} {
+		err := mapSendError(SendPayload{}, &sendError{status: 400, msg: raw})
+		if strings.Contains(err.Error(), "html") || strings.Contains(err.Error(), "snd_") {
+			t.Errorf("echoed %q: %v", raw, err)
+		}
+	}
+}
+
+func TestMapSendError_RateLimitIsTransient(t *testing.T) {
+	err := mapSendError(SendPayload{From: sharedFrom}, &sendError{status: 429, msg: `{"ok":false,"error":"E_RATE_LIMIT_EXCEEDED","sendId":"snd_0123456789abcdef0123456789abcdef"}`})
+	if smtpCode(err) != 451 {
+		t.Fatalf("429 -> %d, want 451", smtpCode(err))
+	}
+	if strings.Contains(err.Error(), "snd_") {
+		t.Fatalf("send id echoed: %v", err)
+	}
+}
+
+func TestDoorKey_TheLoginIsCanonicalisedSoACaseChangeIsStillAResend(t *testing.T) {
+	w := newKeyedWorker(map[string]string{"alice": sharedFrom, "Alice": sharedFrom})
+	addr := boot(t, w)
+	data := msg(sharedFrom, "bob@example.com", "<m@x>", "hello")
+	if err := submit(t, addr, "Alice", "bob@example.com", data); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit(t, addr, "alice", "bob@example.com", data); err != nil {
+		t.Fatal(err)
+	}
+	if d, r := w.counts(); d != 1 || r != 1 {
+		t.Fatalf("dispatches=%d records=%d, want 1 and 1 (Alice and alice are one login)", d, r)
+	}
+}

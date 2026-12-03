@@ -9,16 +9,37 @@ import { realEnv } from "./realdb";
 
 const OPERATOR = "test-token"; // realdb's static both token
 const IDENT = { token: "door-send-identity-token", from: "door@skyphusion.org" };
+const SEND_SLOT = "send-slot-token-0123456789abcdef";
 const BODY = { to: "someone@example.net", subject: "Hello there", text: "the body text", idempotencyKey: "smtp1:" + "a".repeat(64) };
 
 describe("an idempotencyKey from the door is accepted for every send token type", () => {
-  for (const [name, token] of [["static operator token", OPERATOR], ["registry send identity", IDENT.token]] as const) {
+  for (const [name, kind] of [
+    ["static operator token", "operator"],
+    ["send-scope slot token (what the relay normally holds)", "slot"],
+    ["registry send identity", "registry"],
+    ["runtime send identity", "runtime"],
+  ] as const) {
     it(name, async () => {
       const r = realEnv({
         DEFAULT_FROM: "agent@skyphusion.org",
+        POSTERN_API_TOKEN_SEND: SEND_SLOT,
         POSTERN_SEND_IDENTITIES: JSON.stringify({ [await sha256Hex(IDENT.token)]: { from: IDENT.from } }),
         EMAIL: { async send() { return { messageId: "<p@skyphusion.org>" }; } },
       });
+      let token = kind === "operator" ? OPERATOR : kind === "slot" ? SEND_SLOT : IDENT.token;
+      if (kind === "runtime") {
+        const mint = await handleApi(
+          new Request("https://postern.example/api/admin/identities", {
+            method: "POST",
+            headers: { authorization: `Bearer ${OPERATOR}`, "content-type": "application/json" },
+            body: JSON.stringify({ from: "runtime@skyphusion.org", scopes: ["send"] }),
+          }),
+          r.env,
+          r.ctx,
+        );
+        expect(mint.status).toBe(201);
+        token = ((await mint.json()) as { token: string }).token;
+      }
       const post = async () => {
         const res = await handleApi(
           new Request("https://postern.example/api/send", {

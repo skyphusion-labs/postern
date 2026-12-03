@@ -132,6 +132,10 @@ key. The key is not a secret; the Worker scopes the record to the send token and
 | any other 409 | 554 |
 
 Records live 14 days. A send token rotated between the two attempts makes the resend a new send.
+After a 554 "outcome unknown" the same bytes get the same 554 for the whole 14 days: that is the
+design (the mail may have gone). To send it again on purpose, the client must build a new message
+(a new Message-ID or any change to the body gives a new key). A Worker 429 (rate limit) is a 451, so
+the client retries.
 
 ### Listeners (arbitrary, configurable)
 

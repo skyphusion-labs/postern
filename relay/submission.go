@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/mail"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/emersion/go-sasl"
@@ -380,13 +381,17 @@ func mapSendError(p SendPayload, err error) error {
 	case se.status == 401 || se.status == 403:
 		log.Printf("submission send rejected: worker returned %d (treated as transient -- token/WAF, not sender validation): %s", se.status, se.msg)
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "submission temporarily unavailable"}
+	case se.status == 429:
+		// The Worker's rate limit is a refusal that may be retried (E_RATE_LIMIT_EXCEEDED): transient.
+		log.Printf("submission send rate-limited by the worker from=%s", p.From)
+		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 7, 0}, Message: "rate limited, try again later"}
 	case se.status == 413:
 		return &smtp.SMTPError{Code: 552, EnhancedCode: smtp.EnhancedCode{5, 3, 4}, Message: "message too large"}
 	case se.status >= 500:
 		log.Printf("submission send upstream failure (%d): %s", se.status, se.msg)
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "upstream send failed, try again"}
 	default:
-		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "rejected: " + se.msg}
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "rejected: " + workerReason(se.msg)}
 	}
 }
 
@@ -414,4 +419,36 @@ func mapKeyedConflict(p SendPayload, se *sendError) error {
 		log.Printf("submission send conflict at the worker from=%s code=%q", p.From, body.Error)
 		return &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 5, 4}, Message: "submission conflicts with an earlier one; not sent again"}
 	}
+}
+
+var sendIDRe = regexp.MustCompile(`snd_[0-9a-f]{32}`)
+
+// workerReason is what a Worker refusal may say in an SMTP reply: the `message` field alone (or
+// the `error` code), one printable-ASCII line, capped, with any send id removed. Never the raw
+// body: it can carry a send id and whatever else a later Worker adds (#993 M4).
+func workerReason(body string) string {
+	var b struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &b) != nil {
+		return "the worker refused the message"
+	}
+	text := b.Message
+	if text == "" {
+		text = b.Error
+	}
+	var out strings.Builder
+	for _, r := range sendIDRe.ReplaceAllString(text, "") {
+		if r >= 0x20 && r < 0x7f {
+			out.WriteRune(r)
+		}
+		if out.Len() >= 160 {
+			break
+		}
+	}
+	if s := strings.TrimSpace(out.String()); s != "" {
+		return s
+	}
+	return "the worker refused the message"
 }
