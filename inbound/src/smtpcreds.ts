@@ -487,25 +487,27 @@ export async function setPassword(
   return (res.meta?.changes ?? 0) > 0;
 }
 
-/** Create or rotate a credential (upsert on username). The legacy admin route. */
+/** Create or rotate a credential (upsert on username). The legacy admin route. A rotation changes the secret, and the From only when the caller names one; never the disabled flag (#1003): enable and disable go through updateUser (PATCH /api/admin/users/{username}). */
 export async function upsert(
   env: Env,
   username: string,
   fromAddr: string,
   secretHash: string,
   now: string,
+  setFrom = true,
 ): Promise<void> {
   const u = normalizeUsername(username);
+  // setFrom false (the caller named no From): an EXISTING row keeps its stored from_addr,
+  // and fromAddr only seeds a new row (#1003 A2).
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO smtp_credentials (username, from_addr, secret_hash, disabled, created_at, updated_at)
        VALUES (?, ?, ?, 0, ?, ?)
        ON CONFLICT(username) DO UPDATE SET
-         from_addr = excluded.from_addr,
+         from_addr = CASE WHEN ? = 1 THEN excluded.from_addr ELSE smtp_credentials.from_addr END,
          secret_hash = excluded.secret_hash,
-         disabled = 0,
          updated_at = excluded.updated_at`,
-    ).bind(u, fromAddr, secretHash, now, now),
+    ).bind(u, fromAddr, secretHash, now, now, setFrom ? 1 : 0),
     ...mirrorHuman(env, u, now), // #854 M2
   ]);
 }

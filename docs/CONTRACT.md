@@ -680,7 +680,7 @@ none touches D1 directly (#25, #26).
 | POST | `/api/imap/import` | preserve a genuine Sent/Trash/Junk/Archive APPEND from raw MIME without transmitting it; `rawMime` decoding past **22 MiB** is `413 E_PAYLOAD_TOO_LARGE` BEFORE the MIME is parsed | webmail v2 (#352/#493) |
 | DELETE | `/api/messages/{messageId}` | irreversible hard-delete + attachments + Vectorize tombstone (`delete` or `both` scope). A webmail session may delete only mail already in the trash: its own untrashed mail answers `409 E_NOT_IN_TRASH`, an unreadable or absent id answers one `404`, both under `identityScope` (see 10.9.1) | (#278/#352/#731/#745) |
 | POST | `/api/smtp-auth` | validate an SMTP submission login; returns the bound `from` (TRANSPORT-token gated) | M6 (#68) |
-| POST | `/api/admin/smtp-credentials` | mint / rotate a submission credential (returns the secret once) | M6 (#68) |
+| POST | `/api/admin/smtp-credentials` | mint / rotate a submission credential (returns the secret once). A rotation keeps the stored From unless `from` is sent, and never changes the disabled flag; the response carries `from` and `disabled`. Enable and disable: `PATCH /api/admin/users/{username}` | M6 (#68) / #1003 |
 | DELETE | `/api/admin/smtp-credentials/{username}` | revoke a submission credential (an alias of the user delete; ends the user's sessions) | M6 (#68) / #790 |
 | GET/POST | `/api/admin/users` | list users (keyset `limit`/`cursor`, never a hash) or create one (never overwrites: `409 E_CONFLICT`; a generated password is returned once). See webmail-v2-contracts 1.10.4 | #790 |
 | GET/PATCH/DELETE | `/api/admin/users/{username}` | show, change `{disabled?, displayName?, from?}`, or delete a user. Disable, a `from` change and delete end the user's webmail sessions | #790 |
