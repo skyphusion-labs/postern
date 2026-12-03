@@ -101,6 +101,9 @@ function referenceRequiredScope(method: string, path: string): RouteScope | null
   // #1008: personal API tokens, cookie door only; the handler refuses any Bearer.
   if ((method === "GET" || method === "POST" || method === "DELETE") && path === "/api/tokens") return "read";
   if ((method === "POST" || method === "DELETE") && path.startsWith("/api/tokens/") && path.length > "/api/tokens/".length) return "read";
+  if (method === "POST" && path === "/api/door/login") return "door";
+  if (method === "POST" && path === "/api/door/logout") return "read";
+  if (method === "POST" && path === "/api/import") return "organize";
   if (method === "GET" && path === "/api/whoami") return "read";
   if (method === "GET" && (path === "/api/messages" || path === "/api/messages/")) return "read";
   if (method === "GET" && path === "/api/search") return "read";
@@ -139,6 +142,7 @@ const CORPUS = [
   "/api/delegations/mine/exclusions", "/api/delegations/mine/exclusions/", "/api/delegations/mine/exclusions/exc_0123",
   "/api/delegations/mine/exclusionsx",
   "/api/identities", "/api/identities/idn_0123",
+  "/api/door/login", "/api/door/logout", "/api/door", "/api/import", "/api/importx", "/api/door/loginx",
   "/api/tokens", "/api/tokens/", "/api/tokens/crd_0123", "/api/tokens/crd_0123/rotate", "/api/tokensx", "/api/tokensx/a",
   // Pre-gate rows: they never reach the gate, and the table says so.
   "/health", "/", "/robots.txt", "/sitemap.xml", "/webmail", "/.well-known/mta-sts.txt", "/api/smtp-auth", "/api/session",

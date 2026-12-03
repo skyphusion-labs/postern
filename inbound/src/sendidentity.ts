@@ -26,7 +26,7 @@
  *  scope: read state, flags and placement, and nothing else. `admin` (#904) is the
  *  POSTERN_API_TOKEN_ADMIN slot: the admin routes and nothing else (it cannot read, send
  *  or delete mail). `both` = read + send + delete + admin. */
-export type Scope = "read" | "send" | "delete" | "imap" | "organize" | "admin" | "both";
+export type Scope = "read" | "send" | "delete" | "imap" | "organize" | "admin" | "door" | "both";
 
 /** Registry-granted functions only. Never delete/admin: those stay on static `both`.
  *
