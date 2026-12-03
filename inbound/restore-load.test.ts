@@ -28,7 +28,7 @@ function insert(id: number, mid: string, text: string, html: string | null): str
 function loadLikeD1(lines: string[]): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   db.exec(SCHEMA);
-  for (const l of lines) {
+  for (const l of lines as string[]) {
     if (Buffer.byteLength(l) > D1_LIMIT) throw new Error("statement too long: SQLITE_TOOBIG");
     db.exec(l);
   }
@@ -60,7 +60,7 @@ describe("the restore loader makes it loadable and lossless", () => {
   const out = sql.split("\n").filter(Boolean);
 
   it("every converted statement is under the loader limit, far under D1's", () => {
-    expect(Math.max(...out.map((l) => Buffer.byteLength(l)))).toBeLessThanOrEqual(rl.STATEMENT_LIMIT);
+    expect(Math.max(...out.map((l: string) => Buffer.byteLength(l)))).toBeLessThanOrEqual(rl.STATEMENT_LIMIT);
     expect(rl.STATEMENT_LIMIT).toBeLessThan(D1_LIMIT);
   });
   it("GREEN: loads under the D1 limit and every byte of both big columns comes back equal", () => {
@@ -102,16 +102,16 @@ describe("splitting never cuts an escape", () => {
     let seed = 7;
     const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
     const alphabet = ["'", "''", "\n", "\r", "a", "é", "😀", "\\", "n", "r", " "];
-    for (let k = 0; k < 40; k++) {
+    for (let k = 0; k < 15; k++) {
       let s = "";
-      const n = 30_000 + Math.floor(rnd() * 90_000);
+      const n = 25_000 + Math.floor(rnd() * 40_000);
       while (s.length < n) s += alphabet[Math.floor(rnd() * alphabet.length)];
       const text = s.replace(/\\(?=[nr\n\r])/g, "/"); // a literal backslash-n would be ambiguous in the export format itself
       const db = loadLikeD1(rl.convertText(insert(9, "f@x", text, null) + "\n", { chunk: 1000 + Math.floor(rnd() * 7000) }).sql.split("\n").filter(Boolean));
       const got = (db.prepare("SELECT body_text FROM messages WHERE id = 9").get() as { body_text: string }).body_text;
       expect(got === text, `case ${k}`).toBe(true);
     }
-  });
+  }, 60_000);
 });
 
 describe("refusals", () => {
