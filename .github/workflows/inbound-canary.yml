@@ -1,0 +1,65 @@
+name: inbound-canary
+
+# Scheduled inbound MX canary (#987, section 4 of #980; threat model TM-PN1203-ERNST C1-C4).
+#
+# It answers ONE question: does mail from OUTSIDE our Cloudflare account, resolved through
+# public MX, still reach the worker and get stored? It never calls /api/send, so it is
+# independent of the outbound smoke (smoke-staging.yml): an outbound fault does not turn it
+# red, and a broken MX or Email Routing rule does not hide behind a working send.
+#
+# Secrets live in the GitHub ENVIRONMENT `inbound-canary` (give it a branch policy of
+# `main` only, as `production` has for the deploy secrets), not in repository secrets:
+#   POSTERN_CANARY_BASE_URL    worker origin
+#   POSTERN_CANARY_READ_TOKEN  a RUNTIME agent identity: scopes ["read"], bound to the ONE
+#                              canary address. No send, organize or delete. The canary
+#                              refuses to run (red) if /api/whoami says otherwise.
+#   POSTERN_CANARY_TO          that canary address
+#   POSTERN_CANARY_SMTP_URL    a sender OUTSIDE our Cloudflare account, e.g. smtps://smtp.gmail.com:465
+#   POSTERN_CANARY_SMTP_USER / POSTERN_CANARY_SMTP_PASS   its credential
+#   POSTERN_CANARY_FROM        the probe's From (a domain NOT in TRUSTED_SENDER_DOMAINS)
+# No Cloudflare token, and nothing with Email Routing write, is used here.
+#
+# A missing secret is RED on the home repository, never a skip (C1). Forks skip because
+# they have no such Environment.
+#
+# WHAT THIS DOES NOT SEE (say it, do not imply it): if this workflow stops RUNNING
+# (GitHub disables schedules on a repository with no activity for 60 days, or an Actions
+# outage), nothing alarms. A dead canary reads like a green one. Check the run history.
+
+on:
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inbound-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Inbound MX canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    if: github.repository == 'skyphusion-labs/postern'
+    environment: inbound-canary
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Probe inbound MX
+        working-directory: inbound
+        env:
+          POSTERN_CANARY_BASE_URL: ${{ secrets.POSTERN_CANARY_BASE_URL }}
+          POSTERN_CANARY_READ_TOKEN: ${{ secrets.POSTERN_CANARY_READ_TOKEN }}
+          POSTERN_CANARY_TO: ${{ secrets.POSTERN_CANARY_TO }}
+          POSTERN_CANARY_SMTP_URL: ${{ secrets.POSTERN_CANARY_SMTP_URL }}
+          POSTERN_CANARY_SMTP_USER: ${{ secrets.POSTERN_CANARY_SMTP_USER }}
+          POSTERN_CANARY_SMTP_PASS: ${{ secrets.POSTERN_CANARY_SMTP_PASS }}
+          POSTERN_CANARY_FROM: ${{ secrets.POSTERN_CANARY_FROM }}
+        run: node scripts/canary.mjs

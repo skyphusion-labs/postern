@@ -174,8 +174,56 @@ The strongest signal is a real round trip, exactly what `inbound/smoke.mjs`
 asserts: `POST /api/send` a marker message, then poll
 `GET /api/messages?direction=outbound` until the marker appears. Run the smoke on
 a schedule (its outbound leg needs no real inbound mail) and alert if it fails or
-times out. For an **inbound** canary, deliver a message to a watched address and
-poll `GET /api/search?q=` for it (`smoke.mjs --expect-inbound`).
+times out. The smoke's `--expect-inbound` leg is a manual aid, not a canary: it matches a
+word in the subject, so old mail can satisfy it. Use the scheduled canary below.
+
+#### 4.3.1 Inbound MX canary (`inbound-canary.yml`, `inbound/scripts/canary.mjs`)
+
+It answers one question: does mail from **outside your Cloudflare account**, resolved
+through public MX, still reach the worker and get stored? It never calls `/api/send`, so
+an outbound fault does not turn it red and a broken MX or Email Routing rule cannot hide
+behind a working send.
+
+Each run (every 30 minutes):
+
+1. Asks `GET /api/whoami` with the reader token and goes **red before sending** unless the
+   identity reads exactly one address (the canary address), holds exactly `["read"]`, and
+   holds no delegation. A read identity under `AGENT_READ_SCOPE` unset or `estate` reads the
+   whole estate, so set `granted` first (see [DELEGATION.md](DELEGATION.md) section 4.1).
+2. Takes the run start from the worker's own `Date` header (no runner clock skew).
+3. Sends one probe through an SMTP account you hold at a third party (curl over SMTPS,
+   no dependency), subject `postern-canary <32 hex chars from 16 random bytes>`.
+4. Polls `GET /api/messages?direction=inbound` for up to 4 minutes for a row whose subject
+   equals that exact string, whose direction is `inbound`, and whose server `receivedAt` is
+   later than the run start. Old mail, a partial match or an outbound row never passes.
+
+Setup (a GitHub **Environment** named `inbound-canary`, branch policy `main`; repository
+secrets are the wrong place):
+
+| Name | Value |
+|---|---|
+| `POSTERN_CANARY_BASE_URL` | the worker origin |
+| `POSTERN_CANARY_TO` | a dedicated address on your domain that Email Routing delivers to the worker |
+| `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
+| `POSTERN_CANARY_SMTP_URL`, `_USER`, `_PASS` | a free SMTP account outside Cloudflare, for example `smtps://smtp.gmail.com:465` with an app password |
+| `POSTERN_CANARY_FROM` | that account's address; its domain must **not** be in `TRUSTED_SENDER_DOMAINS` |
+
+Properties and limits, stated plainly:
+
+- **A missing secret is red**, not a skip, on the home repository.
+- **No delete token, no Cloudflare token.** Probe rows pile up in the canary mailbox; remove
+  them with `node inbound/scripts/smoke-debris-sweep.mjs --delete --yes` (a delete-scoped
+  token, run by you). It matches only `postern-canary ` plus 32 lowercase hex characters.
+- **The log prints status codes, counts and the first 8 characters of the nonce.** No address,
+  subject, body or token.
+- **It does not alarm if it stops running.** GitHub disables scheduled workflows on a
+  repository with no activity for 60 days, and an Actions outage skips runs. A dead canary
+  reads like a green one. Look at the run history, or add an outside dead-man check.
+- **Trusted writers.** A holder of `POSTERN_TRANSPORT_TOKEN` or an imap-scoped token can write
+  `direction=inbound` rows directly (`POST /ingest`, `/api/imap/import`). They are trusted
+  parties and the canary accepts that. An outsider can make it green only by delivering real
+  mail through MX, which is a true reading.
+- **It proves the route, not the sender's reputation.** One provider path is one vantage.
 
 ### 4.4 Logs and capacity (inside)
 
