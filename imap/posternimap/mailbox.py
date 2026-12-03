@@ -1159,7 +1159,8 @@ class PosternMailbox:
             except PosternError as exc:
                 if exc.status in (401, 403):
                     raise ReadOnlyError(
-                        "EXPUNGE requires POSTERN_API_TOKEN_DELETE (a both-scoped member)",
+                        "EXPUNGE was refused: this credential cannot delete (a service door needs "
+                        "POSTERN_API_TOKEN_DELETE; a user credential needs the delete scope)",
                     ) from exc
                 raise ReadOnlyError(f"EXPUNGE failed: {exc}") from exc
             remove_at.append(i)
