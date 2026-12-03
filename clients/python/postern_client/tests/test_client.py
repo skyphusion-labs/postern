@@ -192,6 +192,19 @@ class SendTest(unittest.TestCase):
         _client(t).send("a@x.com", "Fwd", text="t", forward_message_id="orig-id")
         self.assertEqual(t.last_json()["forwardMessageId"], "orig-id")
 
+    def test_send_and_reply_idempotency_key_and_get_send(self):
+        t = FakeTransport(body=b'{"ok":true,"sendId":"snd_1"}')
+        c = _client(t)
+        c.send("a@x.com", "S", text="t", idempotency_key="k-1")
+        self.assertEqual(t.last_json()["idempotencyKey"], "k-1")
+        c.send("a@x.com", "S", text="t")
+        self.assertNotIn("idempotencyKey", t.last_json())
+        c.reply("m1", text="t", idempotency_key="k-2")
+        self.assertEqual(t.last_json()["idempotencyKey"], "k-2")
+        c.get_send("snd_1")
+        self.assertEqual(t.last.method, "GET")
+        self.assertTrue(t.last.full_url.endswith("/api/sends/snd_1"))
+
     def test_attachment_from_path_guesses_name_and_mime(self):
         import os
         import tempfile

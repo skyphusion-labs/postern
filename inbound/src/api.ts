@@ -28,6 +28,7 @@ import {
   type MessageReadScope,
   type QuoteAudit,
   type SendAs,
+  type SendCaller,
 } from "./mailbox";
 import { serveWebmail } from "./webmail";
 import { authenticate } from "./smtpcreds";
@@ -50,7 +51,8 @@ import {
   noDelegations,
   type AgentDelegations,
 } from "./delegations";
-import { parseRegistry, resolveRegistryIdentity, type Scope, type TokenResolution } from "./sendidentity";
+import { parseRegistry, resolveRegistryIdentity, sha256Hex, type Scope, type TokenResolution } from "./sendidentity";
+import { readForCredential } from "./sendrecord";
 import { agentAudit, agentMessageAudit, auditStatement, OPERATOR_ACTOR, type AuditActor } from "./adminkit";
 import { backfillPrincipals } from "./principals";
 import { handleAdminPrincipals } from "./principaladmin";
@@ -273,7 +275,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (request.method === "POST" && (path === "/api/send" || path === "/send")) {
       const body = await readJson<SendRequest>(request);
       const q = await quoteScope(env, resolution);
-      const result = await send(env, body, ctx, resolution.identity, q.scope, q.audit, await sendAsOf(env, resolution), await agentGuardOf(env, resolution, q.scope));
+      const result = await send(env, body, ctx, resolution.identity, q.scope, q.audit, await sendAsOf(env, resolution), await agentGuardOf(env, resolution, q.scope), callerOf(resolution));
       return json({ ok: true, ...result });
     }
 
@@ -281,7 +283,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (request.method === "POST" && path === "/api/reply") {
       const body = await readJson<ReplyRequest>(request);
       const q = await quoteScope(env, resolution);
-      const result = await reply(env, body, ctx, resolution.identity, q.scope, q.audit, await sendAsOf(env, resolution), await agentGuardOf(env, resolution, q.scope));
+      const result = await reply(env, body, ctx, resolution.identity, q.scope, q.audit, await sendAsOf(env, resolution), await agentGuardOf(env, resolution, q.scope), callerOf(resolution));
       return json({ ok: true, ...result });
     }
 
@@ -738,6 +740,23 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       return json({ ok: true, roles: roleProjection(env) });
     }
 
+    // #986: read one send record. Owner-only: a record this credential did not make, an id
+    // that does not exist and anything malformed all answer the SAME 404 body, so the route
+    // is no oracle for another caller's ids. No list and no estate-wide read.
+    if (request.method === "GET" && (path === "/api/sends" || path.startsWith("/api/sends/"))) {
+      const notFound = () => json({ ok: false, error: "E_NOT_FOUND", message: "send record not found" }, 404);
+      const rest = path.slice("/api/sends/".length);
+      if (path === "/api/sends" || rest === "" || rest.includes("/")) return notFound();
+      let id: string;
+      try {
+        id = decodeURIComponent(rest);
+      } catch {
+        return notFound();
+      }
+      const record = await readForCredential(env, id, callerOf(resolution).credential);
+      return record ? json({ ok: true, ...record }) : notFound();
+    }
+
     // Server-side drafts are identity-owned. Static operator tokens are deliberately
     // insufficient because no trustworthy owner can be derived from them.
     if (path === "/api/drafts" || path.startsWith("/api/drafts/")) {
@@ -766,17 +785,21 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         }));
         // #740 S3: the same quote scope and audit the send and reply routes use.
         const draftQuote = await quoteScope(env, resolution);
+        // A key needs a credential to own it. A session with no principal has none, so its
+        // draft sends keyless, as it did before the send record existed (#986).
+        const draftKey = callerOf(resolution).credential === null ? {} : { idempotencyKey: `draft:${id}:${draft.updatedAt}` };
         let result;
         if ((draft.composeMode === "reply" || draft.composeMode === "replyAll") && draft.sourceMessageId) {
           result = await reply(env, {
             messageId: draft.sourceMessageId,
             mode: draft.composeMode,
+            ...draftKey,
             quoteOriginal: true,
             text: draft.bodyText ?? undefined,
             html: draft.bodyHtml ?? undefined,
             bcc: draft.bcc ? splitRecipientInput(draft.bcc) : undefined,
             attachments,
-          }, ctx, resolution.identity, draftQuote.scope, draftQuote.audit, undefined, await agentGuardOf(env, resolution, draftQuote.scope));
+          }, ctx, resolution.identity, draftQuote.scope, draftQuote.audit, undefined, await agentGuardOf(env, resolution, draftQuote.scope), callerOf(resolution));
         } else {
           if (!draft.to) throw new MailboxError("E_FIELD_MISSING", "draft recipient required");
           result = await send(env, {
@@ -784,17 +807,24 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
             cc: draft.cc ? splitRecipientInput(draft.cc) : undefined,
             bcc: draft.bcc ? splitRecipientInput(draft.bcc) : undefined,
             subject: draft.subject ?? "",
+            ...draftKey,
             text: draft.bodyText ?? undefined,
             html: draft.bodyHtml ?? undefined,
             attachments,
             ...(draft.composeMode === "forward" && draft.sourceMessageId
               ? { forwardMessageId: draft.sourceMessageId }
               : {}),
-          }, ctx, resolution.identity, draftQuote.scope, draftQuote.audit, undefined, await agentGuardOf(env, resolution, draftQuote.scope));
+          }, ctx, resolution.identity, draftQuote.scope, draftQuote.audit, undefined, await agentGuardOf(env, resolution, draftQuote.scope), callerOf(resolution));
         }
         // Delete only after dispatch + sent-copy storage succeeds. Every validation,
         // transport, or storage failure leaves the draft and staged bytes retryable.
-        await store.deleteDraft(env, id, identity);
+        // The provider has already accepted, so a failed delete must not turn into an error
+        // answer: log it and still return the sendId (#986).
+        try {
+          await store.deleteDraft(env, id, identity);
+        } catch (e) {
+          console.error("draft send: delete after dispatch failed", e instanceof Error ? e.name : "error");
+        }
         return json({ ok: true, ...result });
       }
       const attachmentListMatch = /^\/([^/]+)\/attachments$/.exec(suffix);
@@ -2532,6 +2562,15 @@ interface AuthResolution extends TokenResolution {
   principalId?: string | null;
   viaSession?: boolean;
   csrfHash?: string;
+  /** #986: a stable string naming WHICH credential this is, derived by the server and never
+   *  taken from the request: a runtime identity id, the sha256 of a presented token, or a
+   *  session's principal. Absent for a session with no principal. Keys the send record. */
+  credential?: string;
+}
+
+/** The send record's view of who is calling (#986). Null when no credential can be named. */
+function callerOf(resolution: AuthResolution): SendCaller {
+  return { credential: resolution.credential ?? null };
 }
 
 // Resolve the ambient webmail session cookie to an AuthResolution, or null. Consulted
@@ -2550,6 +2589,7 @@ async function resolveCookieAuth(request: Request, env: Env): Promise<AuthResolu
     identity: session.identity,
     caps: session.caps,
     principalId: session.principalId,
+    ...(session.principalId ? { credential: `s:${session.principalId}` } : {}),
     viaSession: true,
     csrfHash: session.csrfHash,
   };
@@ -2711,7 +2751,7 @@ async function resolveToken(request: Request, env: Env): Promise<AuthResolution 
     }
     if (eq && matched === null) matched = scope;
   }
-  if (matched !== null) return { scope: matched };
+  if (matched !== null) return { scope: matched, credential: `t:${await sha256Hex(got)}` };
 
   // No static match: consult the per-identity registry. A hit is a known per-member
   // token with caps + authoritative identity; a miss (incl. an entry whose From is off
@@ -2726,7 +2766,7 @@ async function resolveToken(request: Request, env: Env): Promise<AuthResolution 
     // Prefer send if present so any scope-only path cannot treat a dual-cap token as
     // read-only (audit note). Never use static `both` here (no delete/admin).
     const scope: Scope = hit.caps.includes("send") ? "send" : "read";
-    return { scope, identity: hit.identity, caps: [...hit.caps] };
+    return { scope, identity: hit.identity, caps: [...hit.caps], credential: `t:${await sha256Hex(got)}` };
   }
   //   3. Runtime agent identities (#801): minted through the API, stored as a sha256 hash
   //      in D1. Consulted LAST, so a static token and an env-registry entry resolve
@@ -2736,7 +2776,7 @@ async function resolveToken(request: Request, env: Env): Promise<AuthResolution 
   const runtime = await resolveRuntimeIdentity(env, got, allowedDomain);
   if (runtime) {
     const scope: Scope = runtime.caps.includes("send") ? "send" : "read";
-    return { scope, identity: runtime.identity, caps: [...runtime.caps], identityId: runtime.id };
+    return { scope, identity: runtime.identity, caps: [...runtime.caps], identityId: runtime.id, credential: `i:${runtime.id}` };
   }
   return null;
 }
@@ -2793,13 +2833,19 @@ function preGateErrorResponse(err: unknown, route: string, message: string): Res
 
 function errorResponse(err: unknown): Response {
   if (err instanceof MailboxError) {
-    return json({ ok: false, error: err.code, message: err.message }, err.status);
+    return json({ ok: false, error: err.code, message: err.message, ...sendIdOf(err) }, err.status);
   }
   // Errors thrown by the EMAIL binding / transport carry a .code (E_* string).
   const code = errorCode(err);
   const message = err instanceof Error ? err.message : "send failed";
   const status = RETRYABLE.has(code) ? 502 : 400;
-  return json({ ok: false, error: code, message }, status);
+  return json({ ok: false, error: code, message, ...sendIdOf(err) }, status);
+}
+
+/** #986: the send record an error is about, so a caller that got a 4xx/5xx can still read it. */
+function sendIdOf(err: unknown): { sendId?: string } {
+  const id = err && typeof err === "object" ? (err as { sendId?: unknown }).sendId : undefined;
+  return typeof id === "string" ? { sendId: id } : {};
 }
 
 function errorCode(err: unknown): string {

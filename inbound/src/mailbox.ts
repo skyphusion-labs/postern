@@ -9,7 +9,8 @@
 import * as store from "./store";
 import { htmlToText, cleanBody } from "./ingest";
 import { selectTransport, type OutboundMessage, type OutboundAttachment } from "./transport/index";
-import type { BoundIdentity } from "./sendidentity";
+import { sha256Hex, type BoundIdentity } from "./sendidentity";
+import * as sendrecord from "./sendrecord";
 import { sanitizeHtml } from "./sanitize-html";
 import { allowedFromDomain } from "./fromdomain";
 import { headerNameProblem } from "./headernames";
@@ -40,6 +41,9 @@ export interface SendRequest {
   attachments?: SendAttachment[];
   /** Stored message to quote as a forward. Recipients remain caller-selected. */
   forwardMessageId?: string;
+  /** #986: retry-safe send. The same key from the same credential and From reconciles to
+   *  ONE send record; never to a second send. 1-128 chars of A-Z a-z 0-9 . _ : - */
+  idempotencyKey?: string;
 }
 
 export interface ReplyRequest {
@@ -57,11 +61,25 @@ export interface ReplyRequest {
   quoteOriginal?: boolean;
   /** Same attachments shape as send (#363): base64 over JSON, worker-authoritative caps. */
   attachments?: SendAttachment[];
+  /** #986: same retry-safe key as SendRequest.idempotencyKey. */
+  idempotencyKey?: string;
 }
 
 export interface SendResult {
   messageId: string;
-  threadId: string;
+  /** Null only when the provider accepted the send and the Sent-copy save failed
+   *  (`sentCopy: false`): there is no stored thread to name (#986). */
+  threadId: string | null;
+  /** #986: the durable send record. GET /api/sends/{sendId} reads it. Server-minted,
+   *  random; not the Message-ID and not the idempotency key. */
+  sendId: string;
+  /** #986: always "accepted" on a 2xx send: the provider took it. */
+  state: "accepted";
+  /** #986: false when the provider accepted but saving the Sent copy failed. The mail WAS
+   *  sent; it is not in this mailbox's Sent folder. */
+  sentCopy: boolean;
+  /** #986: true when this answer is the replay of an earlier accepted send for the same key. */
+  replayed: boolean;
   /** Present only on a send_as send (#740 S4): the agent identity that actually sent
    *  it, written as the RFC 5322 `Sender:` header, while `from` is the human. */
   sender?: string;
@@ -79,6 +97,8 @@ export interface SendResult {
 export class MailboxError extends Error {
   readonly code: string;
   readonly status: number;
+  /** #986: the send record this error is about, when there is one. Safe to show its owner. */
+  sendId?: string;
   constructor(code: string, message: string, status = 400) {
     super(message);
     this.name = "MailboxError";
@@ -485,10 +505,13 @@ export async function send(
   quoteAudit?: QuoteAudit,
   sendAs?: SendAs,
   agentGuard?: store.AgentGuard,
+  caller?: SendCaller,
 ): Promise<SendResult> {
   if (!req || typeof req !== "object") {
     throw new MailboxError("E_VALIDATION_ERROR", "request body must be an object");
   }
+  const keyIssue = sendrecord.keyProblem(req.idempotencyKey);
+  if (keyIssue) throw new MailboxError("E_VALIDATION_ERROR", keyIssue);
   let original: store.StoredMessage | null = null;
   if (req.forwardMessageId !== undefined) {
     if (typeof req.forwardMessageId !== "string" || !req.forwardMessageId.trim()) {
@@ -546,11 +569,20 @@ export async function send(
     : req.subject!;
   rejectCRLF("subject", subject);
 
-  // #740 S3: the audit row for a forward of granted mail, written BEFORE dispatch.
-  if (original) await auditQuote(env, original.messageId, "forward", quoteAudit);
-  // #740 S4: the send_as audit row, also BEFORE dispatch, fail closed.
-  if (delegated) await sendAs!.record(delegated.address, "send");
-  return dispatchAndStore(env, ctx, {
+  // #986: claim the send record AFTER validation (a bad request cannot fill the table) and
+  // BEFORE the audit rows (a replay never re-audits and never dispatches).
+  const claimed = await claimSend(env, caller, req.idempotencyKey, from, delegated?.sender, to.length + cc.length + bcc.length, async () => ({
+    k: "send", to, cc, bcc, from: from.email, replyTo: replyTo?.email ?? null, subject,
+    html: body.html ?? null, text: body.text ?? null, headers,
+    attachments: await attachmentPrints(attachments), forward: req.forwardMessageId ?? null,
+  }));
+  if ("replay" in claimed) return claimed.replay;
+  return dispatchAndStore(env, ctx, claimed.handle, async () => {
+    // #740 S3: the audit row for a forward of granted mail, written BEFORE dispatch.
+    if (original) await auditQuote(env, original.messageId, "forward", quoteAudit);
+    // #740 S4: the send_as audit row, also BEFORE dispatch, fail closed.
+    if (delegated) await sendAs!.record(delegated.address, "send");
+  }, {
     to,
     cc,
     bcc,
@@ -591,10 +623,13 @@ export async function reply(
   quoteAudit?: QuoteAudit,
   sendAs?: SendAs,
   agentGuard?: store.AgentGuard,
+  caller?: SendCaller,
 ): Promise<SendResult> {
   if (!req || typeof req !== "object" || typeof req.messageId !== "string" || !req.messageId.trim()) {
     throw new MailboxError("E_FIELD_MISSING", "messageId is required");
   }
+  const keyIssue = sendrecord.keyProblem(req.idempotencyKey);
+  if (keyIssue) throw new MailboxError("E_VALIDATION_ERROR", keyIssue);
   if (!req.html && !req.text) {
     throw new MailboxError("E_FIELD_MISSING", "at least one of html or text is required");
   }
@@ -668,12 +703,20 @@ export async function reply(
   };
 
   const body = req.quoteOriginal ? appendQuote(original, req.html, req.text) : { html: req.html, text: req.text };
-  // #740 S3: a reply to granted mail reads it (its parties, subject and thread, and the
-  // body when quoted), so it is audited BEFORE dispatch, quoted or not.
-  await auditQuote(env, original.messageId, "reply", quoteAudit);
-  // #740 S4: the send_as audit row, BEFORE dispatch, fail closed.
-  if (delegated) await sendAs!.record(delegated.address, "reply");
-  return dispatchAndStore(env, ctx, {
+  // #986: claim after validation, before the audit rows (see send()).
+  const claimed = await claimSend(env, caller, req.idempotencyKey, from, delegated?.sender, to.length + cc.length + bcc.length, async () => ({
+    k: "reply", target: original.messageId, mode: req.mode ?? "reply", to, cc, bcc, from: from.email,
+    replyTo: delegated?.from.email ?? null, subject: replySubject, html: body.html ?? null, text: body.text ?? null,
+    quote: !!req.quoteOriginal, attachments: await attachmentPrints(attachments),
+  }));
+  if ("replay" in claimed) return claimed.replay;
+  return dispatchAndStore(env, ctx, claimed.handle, async () => {
+    // #740 S3: a reply to granted mail reads it (its parties, subject and thread, and the
+    // body when quoted), so it is audited BEFORE dispatch, quoted or not.
+    await auditQuote(env, original.messageId, "reply", quoteAudit);
+    // #740 S4: the send_as audit row, BEFORE dispatch, fail closed.
+    if (delegated) await sendAs!.record(delegated.address, "reply");
+  }, {
     to,
     cc,
     bcc,
@@ -715,11 +758,138 @@ interface DispatchInput {
   threadGuard?: store.AgentGuard;
 }
 
-async function dispatchAndStore(env: Env, ctx: ExecutionContext, d: DispatchInput): Promise<SendResult> {
-  const messageId = generateMessageId(d.from.email);
-  const safeHtml = d.html === undefined ? undefined : sanitizeHtml(d.html);
-  if (!d.text && !safeHtml) {
-    throw new MailboxError("E_FIELD_MISSING", "message has no content after HTML sanitization");
+/**
+ * Who is sending, as far as the send record is concerned (#986). `credential` is a string
+ * the API derives from the presented credential (runtime identity id, token hash, or the
+ * session principal), never from the request. Null means there is none to name: the RPC
+ * entrypoints and a session with no principal. Such a caller still gets a record, under an
+ * owner nobody else shares, and cannot use an idempotency key.
+ */
+export interface SendCaller {
+  credential: string | null;
+}
+
+interface SendHandle {
+  id: string;
+  messageId: string;
+  attempts: number;
+}
+
+/** sha256 over each attachment, so the fingerprint is stable without holding two copies. */
+async function attachmentPrints(attachments: OutboundAttachment[] | undefined): Promise<string[]> {
+  return Promise.all(
+    (attachments ?? []).map(async (a) => sha256Hex(`${a.filename ?? ""}\n${a.mimeType ?? ""}\n${a.content}`)),
+  );
+}
+
+/**
+ * Take the send record for this send, or answer from it. Fails closed: a record that
+ * cannot be written throws BEFORE any dispatch. A replay of an accepted send is returned
+ * as the original result; pending, unknown and a changed body are 409s. Nothing here ever
+ * reaches the transport.
+ */
+async function claimSend(
+  env: Env,
+  caller: SendCaller | undefined,
+  key: string | undefined,
+  from: EmailAddress,
+  sender: EmailAddress | undefined,
+  recipientCount: number,
+  fingerprintOf: () => Promise<unknown>,
+): Promise<{ handle: SendHandle } | { replay: SendResult }> {
+  const credential = caller?.credential ?? null;
+  if (key !== undefined && credential === null) {
+    throw new MailboxError("E_VALIDATION_ERROR", "idempotencyKey is not available to this credential");
+  }
+  const fingerprint = key === undefined ? "none" : await sha256Hex(JSON.stringify(await fingerprintOf()));
+  let c: sendrecord.Claim;
+  try {
+    c = await sendrecord.claim(env, {
+      credential,
+      fromEmail: from.email,
+      key,
+      fingerprint,
+      messageId: generateMessageId(from.email),
+      recipientCount,
+    });
+  } catch (e) {
+    // Fail closed, with a fixed answer: nothing was dispatched, so a retry is safe, and the
+    // storage error text (a SQL or D1 message) is never echoed to the caller.
+    console.error("send record: claim failed", e instanceof Error ? e.name : "error");
+    throw new MailboxError("E_INTERNAL_SERVER_ERROR", "send record unavailable; nothing was sent", 503);
+  }
+  switch (c.kind) {
+    case "claimed":
+      return { handle: { id: c.id, messageId: c.messageId, attempts: c.attempts } };
+    case "replay":
+      return {
+        replay: {
+          messageId: c.record.messageId,
+          threadId: c.record.threadId,
+          from: from.email,
+          ...(sender ? { sender: sender.email } : {}),
+          ...(c.record.providerMessageId ? { providerMessageId: c.record.providerMessageId } : {}),
+          sendId: c.record.sendId,
+          state: "accepted",
+          sentCopy: c.record.sentCopy,
+          replayed: true,
+        },
+      };
+    case "in_progress":
+      throw Object.assign(new MailboxError("E_SEND_IN_PROGRESS", "a send with this idempotency key is still in progress; read its record", 409), { sendId: c.id });
+    case "unknown":
+      throw Object.assign(
+        new MailboxError("E_SEND_OUTCOME_UNKNOWN", "the outcome of the send with this idempotency key is unknown; read its record, and send again only with a new idempotencyKey", 409),
+        { sendId: c.id },
+      );
+    case "mismatch":
+      throw new MailboxError("E_IDEMPOTENCY_MISMATCH", "this idempotency key was already used for a different request", 409);
+  }
+}
+
+/** Best effort: the state write must never turn a send's outcome into a different error. */
+async function quietly(what: string, op: () => Promise<void>): Promise<void> {
+  try {
+    await op();
+  } catch (e) {
+    console.error(`send record: ${what} write failed`, e instanceof Error ? e.name : "error");
+  }
+}
+
+/** Mark a failure that happened BEFORE the provider was called (nothing left), and hand the
+ *  error back carrying the record id. */
+async function failBeforeDispatch(env: Env, h: SendHandle, err: unknown): Promise<unknown> {
+  const { code } = sendrecord.classifyDispatchError(err);
+  await quietly("failed", () => sendrecord.markOutcome(env, h.id, "failed", code));
+  return withSendId(err, h.id);
+}
+
+function withSendId(err: unknown, id: string): unknown {
+  if (err && typeof err === "object") (err as { sendId?: string }).sendId = id;
+  return err;
+}
+
+async function dispatchAndStore(
+  env: Env,
+  ctx: ExecutionContext,
+  h: SendHandle,
+  pre: () => Promise<void>,
+  d: DispatchInput,
+): Promise<SendResult> {
+  const messageId = h.messageId;
+  let safeHtml: string | undefined;
+  let transport: ReturnType<typeof selectTransport>;
+  try {
+    await pre();
+    safeHtml = d.html === undefined ? undefined : sanitizeHtml(d.html);
+    if (!d.text && !safeHtml) {
+      throw new MailboxError("E_FIELD_MISSING", "message has no content after HTML sanitization");
+    }
+    transport = selectTransport(env);
+  } catch (e) {
+    // Nothing has left: a retry with the same key may take the record back.
+    const err = await failBeforeDispatch(env, h, e);
+    throw err;
   }
   const outbound: OutboundMessage = {
     messageId,
@@ -739,8 +909,19 @@ async function dispatchAndStore(env: Env, ctx: ExecutionContext, d: DispatchInpu
   const headers: Record<string, string> = { ...d.headers, "Message-ID": `<${messageId}>` };
   outbound.headers = headers;
 
-  const transport = selectTransport(env);
-  const { providerMessageId } = await transport.dispatch(outbound);
+  let providerMessageId: string | undefined;
+  try {
+    ({ providerMessageId } = await transport.dispatch(outbound));
+  } catch (e) {
+    // failed only when the refusal is CERTAIN to precede acceptance; anything else may
+    // have been sent, so it is unknown and is never dispatched again from this record.
+    const { state, code } = sendrecord.classifyDispatchError(e);
+    await quietly(state, () => sendrecord.markOutcome(env, h.id, state, code));
+    throw withSendId(e, h.id);
+  }
+  // The provider took it. Record that NOW, independent of the Sent-copy save below: from
+  // here no path may answer 5xx, because a 5xx invites the retry that sends it twice.
+  await quietly("accepted", () => sendrecord.markAccepted(env, h.id, providerMessageId));
   // Cloudflare Email Sending replaces our Message-ID with its own (transport/cf.ts strips
   // ours), so the recipient only ever sees the provider id, and their reply quotes it in
   // In-Reply-To / References. Record it on the sent copy as claimed_id: thread resolution
@@ -749,7 +930,9 @@ async function dispatchAndStore(env: Env, ctx: ExecutionContext, d: DispatchInpu
   const claimedId = wireId && wireId !== messageId ? wireId : null;
 
   // Store the sent copy in the same store so the thread is complete (#27).
-  const put = await store.put(
+  let put: Awaited<ReturnType<typeof store.put>> | null = null;
+  try {
+    put = await store.put(
     env,
     {
       messageId,
@@ -800,17 +983,36 @@ async function dispatchAndStore(env: Env, ctx: ExecutionContext, d: DispatchInpu
       claimedId,
     },
     ctx,
-  );
+    );
+  } catch (e) {
+    // #986: the provider ACCEPTED this send, so a failed Sent-copy save is not a failed send.
+    // The record stays accepted with stored=0 and the response says sentCopy:false.
+    console.error("sent copy save failed after provider acceptance", e instanceof Error ? e.name : "error");
+  }
+  if (put) {
+    const saved = put;
+    await quietly("stored", () => sendrecord.markStored(env, h.id, d.forcedThreadId ?? saved.threadId));
+  }
 
   // A reply must land in the original's thread even if the parent row is the
   // very first message (its thread_id == its own id, which resolveThreadId also
   // returns). forcedThreadId is asserted only as a safety net for the reply path.
-  const threadId = d.forcedThreadId ?? put.threadId;
+  const threadId = put ? (d.forcedThreadId ?? put.threadId) : (d.forcedThreadId ?? null);
   // `from` is the address resolveFrom settled on, the same string store.put
   // wrote to from_addr above. Reporting it is how a caller sees a substitution
   // a bound identity made (#804), instead of echoing the from they asked for.
   // Under send_as, `sender` reports the identity that really sent it (#740 S4).
-  return { messageId, threadId, from: d.from.email, ...(d.sender ? { sender: d.sender.email } : {}), providerMessageId };
+  return {
+    messageId,
+    threadId,
+    from: d.from.email,
+    ...(d.sender ? { sender: d.sender.email } : {}),
+    providerMessageId,
+    sendId: h.id,
+    state: "accepted",
+    sentCopy: put !== null,
+    replayed: false,
+  };
 }
 
 function validateHeaders(headers: Record<string, string> | undefined): Record<string, string> {
