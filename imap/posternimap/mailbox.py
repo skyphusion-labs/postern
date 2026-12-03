@@ -41,7 +41,7 @@ from zope.interface import implementer
 from twisted.mail import imap4
 
 from .client import Draft, Message, MessageSummary, PosternClient, PosternError
-from .rfc822 import header_text
+from .rfc822 import _encode_address_header, header_text
 from .measure import Meter
 from .message import PosternIMAPMessage
 from .serialqueue import SerialQueue
@@ -583,7 +583,14 @@ class PosternMailbox:
         """The item as this login may see it: the Bcc field dropped unless the viewer sent it."""
         if item is None or not self._bcc_hidden(item):
             return item
-        return dataclasses.replace(item, bcc=None)
+        changes: dict[str, Any] = {"bcc": None}
+        # RFC822.SIZE must equal the octets served: the view has no Bcc line, so the
+        # cached projection (which counted it) shrinks by that line.
+        cached = getattr(item, "projected_size", None)
+        if cached is not None:
+            line = ("Bcc: %s\r\n" % _encode_address_header(item.bcc)).encode("utf-8")
+            changes["projected_size"] = max(0, int(cached) - len(line))
+        return dataclasses.replace(item, **changes)
 
     def _wrap(self, seq: int):
         idx0 = seq - 1
@@ -660,6 +667,7 @@ class PosternMailbox:
             return []
         by_uid = {s.uid: i + 1 for i, s in enumerate(self._summaries)}
         out: List[int] = []
+        bcc_only: List[Tuple[int, int]] = []
         cursor: Optional[str] = None
         pages = 0
         max_pages = self._search_max_pages()
@@ -685,6 +693,9 @@ class PosternMailbox:
                     # only the window/folder membership filter.
                     continue
                 if self._bcc_only_hit(self._summaries[seq - 1], field, term):
+                    # Only the Bcc list explains it as far as the headers go; a body match
+                    # may still be real. Decided once below, from a BODY search.
+                    bcc_only.append((h.uid, seq))
                     continue
                 out.append(h.uid if uid else seq)
             cursor = page.cursor
@@ -701,6 +712,12 @@ class PosternMailbox:
                     % (max_pages, field, self._direction)
                 )
                 break
+        if bcc_only:
+            # TEXT = header matches (minus Bcc) + a BODY search: a body match is never dropped.
+            body_uids = set(self.search_substr("body", term, uid=True))
+            for h_uid, seq in bcc_only:
+                if h_uid in body_uids:
+                    out.append(h_uid if uid else seq)
         out.sort()
         return out
 
@@ -710,8 +727,8 @@ class PosternMailbox:
         The worker searches as the estate for this door, so TEXT matches the Bcc column.
         For a login that may not see that list, drop a hit whose term occurs in the Bcc
         list and in no other header we hold. That also drops a body-only match whose term
-        happens to occur in the Bcc list: the door cannot tell the two apart without the
-        body, and it fails toward not matching."""
+        happens to occur in the Bcc list; search_substr gives those back by asking for a BODY
+        search, so TEXT is the header matches (minus Bcc) plus the body matches."""
         if field != "text" or not self._bcc_hidden(summary):
             return False
         needle = (term or "").lower()

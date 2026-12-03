@@ -6,7 +6,7 @@
 import { sha256hex, representableId } from "./ingest";
 import { EMBED_VERSION, embedChunks } from "./embedtext";
 import { SIMILAR_IDS_CAP, capPerKey, foldThreads, queryTokens, rankFamilies, templateKey } from "./semrank";
-import { PROJECTION_VERSION, projectRfc822Size } from "./rfc822Project";
+import { PROJECTION_VERSION, bccHeaderBytes, projectRfc822Size } from "./rfc822Project";
 import { allowedFromDomain } from "./fromdomain";
 
 /** A message row plus its attachment metadata. Column names are the field names. */
@@ -1092,7 +1092,9 @@ function parseDeliveredTo(deliveredTo: string | null, toAddr: string): string[] 
  *  viewer the `bcc` field is dropped and Bcc addresses are taken out of `deliveredTo`
  *  (a Bcc recipient keeps their own address). `viewers` is the caller's read scope; absent
  *  means an estate reader (operator token, RPC door), who sees the row as stored. */
-export function viewForRecipient<T extends { direction: string; from: string; bcc: string | null; deliveredTo: string[] }>(
+export function viewForRecipient<
+  T extends { direction: string; from: string; bcc: string | null; deliveredTo: string[]; projectedSize?: number | null },
+>(
   m: T,
   viewers: readonly string[] | undefined,
 ): T {
@@ -1101,7 +1103,10 @@ export function viewForRecipient<T extends { direction: string; from: string; bc
   if (m.direction === "outbound" && mine.includes(m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase()))) return m;
   const hidden = new Set(parseRecipients(m.bcc).map((a) => a.toLowerCase()));
   for (const v of mine) hidden.delete(v);
-  return { ...m, bcc: null, deliveredTo: m.deliveredTo.filter((a) => !hidden.has(a.toLowerCase())) };
+  const out = { ...m, bcc: null, deliveredTo: m.deliveredTo.filter((a) => !hidden.has(a.toLowerCase())) };
+  // The size is the size of the view served: the Bcc header line is not in it.
+  if (typeof m.projectedSize === "number") out.projectedSize = Math.max(0, m.projectedSize - bccHeaderBytes(m.bcc));
+  return out;
 }
 
 /** The addresses that count as the reader's own for a sent copy's Bcc rules. */
@@ -3602,6 +3607,10 @@ async function hybridSearch(env: Env, q: SearchQuery, trace?: VectorTrace[]): Pr
     hasAttachment: q.hasAttachment,
     seen: q.seen,
     viewer: q.viewer,
+    // The Bcc rules ride along: a half left without them would search the Bcc column or
+    // match a Bcc-only to= address as the estate.
+    bccViewer: q.bccViewer,
+    bccRole: q.bccRole,
     // #853: both halves carry the guard; a field left off here would leak through hybrid.
     agentGuard: q.agentGuard,
     familyRank: q.familyRank,
