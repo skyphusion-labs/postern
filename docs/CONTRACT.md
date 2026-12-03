@@ -384,6 +384,22 @@ metadata; 20 on a legacy V1 index), and we need metadata to read `message_id` ba
 
 To prove a message is NOT present, use `fts`, which is exhaustively keyset-paged.
 
+**Fresh mail in `mode=semantic` (#963).** Vectorize applies an upsert asynchronously (window 1
+measured 127 to 213 s from upsert to queryable), so a vector search cannot see mail from the last
+few minutes. `mode=semantic` therefore ALSO runs a keyword (`fts`) pass over mail whose vector
+upsert is newer than the index's processing point, and appends those matches after the scored
+hits. Each carries `indexPending: true` and no `score`; a hit the index already serves is the
+scored one, never listed twice. These hits pass through exactly the same viewer, direction, lens,
+`from`, Bcc, mailbox, date, attachment and `seen` rules as the vector hits, so a member sees
+only their own. The index's processing point is estate-wide and is NEVER returned: `indexPending`
+is a boolean on a hit the caller may already see, and a response with none says nothing about
+the index or about other mailboxes. `limit` still bounds the answer (fresh hits take at most
+half of it); anything left off sets `complete: false` with a `degraded` reason. The default mode
+(`fts`) is unchanged, and `hybrid` already carries a keyword half, so it is unchanged too. The
+pass is skipped, with no error, when the binding reports no processing point. The processing
+point is read with one `describe()` per Worker instance per 10 seconds. The `search-debug` route
+(`fused`) shows the vector search alone and does not include this pass.
+
 If the AI or Vectorize binding is not configured, semantic/hybrid return zero rows with
 `complete: false` and a `degraded` reason naming the missing binding. They do NOT return a bare
 empty page: zero rows with a null cursor is the wire form of "searched and found nothing", and what
