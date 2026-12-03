@@ -219,13 +219,22 @@ export async function mintNativeSession(
 ): Promise<Minted | null> {
   const account = await authenticateAccount(env, username, password);
   if (!account) return null;
-  return await insertSession(env, account);
+  // null here is a password that changed between the verify and the write: the same answer as a
+  // wrong password, because the password that was typed is no longer the account's password.
+  return await insertSessionIfCurrent(env, account);
 }
 
 // Write a fresh session row for a verified account: a NEW opaque id and CSRF token
 // every time (fixation resistance), the minting username (#790, so the account's
 // sessions can be ended and re-checked), and the display name for "Sending as".
 export async function insertSession(env: Env, account: AuthenticatedAccount): Promise<Minted> {
+  const minted = await insertSessionIfCurrent(env, { ...account, secretHash: undefined });
+  if (!minted) throw new Error("session insert wrote no row"); // unreachable without a verified hash
+  return minted;
+}
+
+// The verified-sign-in form: null when the verified hash is no longer the stored one.
+async function insertSessionIfCurrent(env: Env, account: AuthenticatedAccount): Promise<Minted | null> {
   const rawId = randomToken();
   const csrfToken = randomToken();
   const idHash = await sha256Hex(rawId);
@@ -250,14 +259,18 @@ export async function insertSession(env: Env, account: AuthenticatedAccount): Pr
     console.error("session principal lookup failed; minting without one", err instanceof Error ? err.message : String(err));
   }
 
-  await env.DB.prepare(
+  // With a verified hash the row is written only while that hash is still the stored one, in
+  // the same statement, so a password change landing after the verify cannot leave a session.
+  const written = await env.DB.prepare(
     `INSERT INTO webmail_sessions
        (id_hash, identity, display_name, caps, csrf_hash, issued_at, last_seen_at, expires_at, revoked, username, principal_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+     WHERE ? IS NULL OR EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0)`,
   )
     .bind(idHash, account.fromAddr, account.displayName, caps.join(","), csrfHash, issuedAt, issuedAt, expiresAt,
-      account.username, principalId)
+      account.username, principalId, account.secretHash ?? null, normalizeUsername(account.username), account.secretHash ?? null)
     .run();
+  if ((written.meta?.changes ?? 0) === 0) return null;
 
   const identity: BoundIdentity = { from: account.fromAddr };
   if (account.displayName) identity.displayName = account.displayName;
