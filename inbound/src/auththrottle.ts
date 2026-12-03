@@ -129,8 +129,14 @@ export function accountKeys(username: string): AttemptKeys {
  * smtpcreds.lookup uses, so Conrad@... and conrad@... share one budget.
  */
 export function attemptKeys(request: Request, username: string): AttemptKeys {
+  return attemptKeysFor(username, request.headers.get("cf-connecting-ip") || "");
+}
+
+/** The same key set from an explicit client address: the IMAP door login (#1008) relays the
+ *  IMAP client's address, trusted only because the caller holds the `door` slot. */
+export function attemptKeysFor(username: string, clientIp: string): AttemptKeys {
   const account = "a:" + normalizeUsername(username).slice(0, MAX_ACCOUNT_KEY);
-  const ip = (request.headers.get("cf-connecting-ip") || "").trim();
+  const ip = clientIp.trim();
   return ip ? { account, client: "i:" + ip.slice(0, MAX_CLIENT_KEY) } : { account };
 }
 

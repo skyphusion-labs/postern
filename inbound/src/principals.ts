@@ -28,6 +28,7 @@ export const SERVICE_PRINCIPALS: ReadonlyArray<{ id: string; displayName: string
   { id: "svc_imap", displayName: "POSTERN_API_TOKEN_IMAP" },
   { id: "svc_organize", displayName: "POSTERN_API_TOKEN_ORGANIZE" },
   { id: "svc_admin", displayName: "POSTERN_API_TOKEN_ADMIN" },
+  { id: "svc_door", displayName: "POSTERN_API_TOKEN_DOOR" },
 ];
 
 /** The principal every operator (static `both`) action is audited as. */
