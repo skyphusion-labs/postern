@@ -37,6 +37,9 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { INCLUDE, exportArgs, readSchema, coverageProblems } from "./backup-tables.mjs";
+import { convertFile } from "./restore-load.mjs";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const INBOUND = resolve(HERE, "..");
@@ -98,6 +101,19 @@ export function sequenceSql(seq) {
 export const countRows = (runQuery, tables = INCLUDE) => Object.fromEntries(tables.map((t) => [t, runQuery(`SELECT COUNT(*) AS n FROM ${t}`)[0].n]));
 
 export const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
+
+/** Row counts per table, read from the INSERT statements in an export file. This is the
+ *  ground truth for the SNAPSHOT: production can grow while an export runs, so counts taken
+ *  from a live query before or after it describe a different moment. */
+export async function exportCounts(path) {
+  const counts = Object.fromEntries(INCLUDE.map((t) => [t, 0]));
+  const rl = createInterface({ input: createReadStream(path, { encoding: "utf8" }), crlfDelay: Infinity });
+  for await (const line of rl) {
+    const m = /^INSERT INTO "([A-Za-z0-9_]+)"/.exec(line);
+    if (m && m[1] in counts) counts[m[1]]++;
+  }
+  return counts;
+}
 
 // ---------- plumbing ----------
 
@@ -173,7 +189,7 @@ const say = (m) => console.log(m);
 
 // ---------- commands ----------
 
-function cmdExport(d) {
+async function cmdExport(d) {
   const problems = coverageProblems(readSchema());
   if (problems.length > 0) throw new Error(`backup list out of step with schema.sql: ${problems[0]}`);
   const prodDb = need(d.o, "prod-db");
@@ -193,8 +209,10 @@ function cmdExport(d) {
     const bytes = readFileSync(f);
     att.push({ key, sha256: sha256(bytes), size: bytes.length });
   }
-  d.writeJson("prod.json", { counts: after, countsBefore: before, prodMoved: JSON.stringify(before) !== JSON.stringify(after), seq, secretNames: names, attachments: att, exportedAt: new Date().toISOString() });
-  say(`export ok: tables=${INCLUDE.length} secretNames=${names.length} attachmentsSampled=${att.length} prodMovedDuringExport=${JSON.stringify(before) !== JSON.stringify(after)}`);
+  const snapshot = await exportCounts(join(d.dir, "prod.data.sql"));
+  const moved = Object.keys(after).filter((t) => before[t] !== after[t]);
+  d.writeJson("prod.json", { counts: snapshot, countsBefore: before, countsAfter: after, prodMoved: moved.length > 0, tablesThatMoved: moved, seq, secretNames: names, attachments: att, exportedAt: new Date().toISOString() });
+  say(`export ok: tables=${INCLUDE.length} secretNames=${names.length} attachmentsSampled=${att.length} prodMovedDuringExport=${moved.length > 0} (verify compares to the snapshot counted from the export file)`);
 }
 
 function cmdUp(d) {
@@ -216,12 +234,16 @@ function cmdUp(d) {
   say(`up ok: drill D1 and bucket created, id differs from production: true, EMAIL binding: none (${d.local ? "local rehearsal" : "remote"})`);
 }
 
-function cmdLoad(d) {
+async function cmdLoad(d) {
   const prod = JSON.parse(readFileSync(join(d.dir, "prod.json"), "utf8"));
   d.d1(["--file", join(INBOUND, "schema.sql")]);
   // schema.sql seeds the static-slot principals; the backup carries them too. Clear first.
   d.d1(["--command", "DELETE FROM principals;"]);
-  d.d1(["--file", join(d.dir, "prod.data.sql")]);
+  // D1 refuses a statement over 100 KB, and a real export has some. Rewrite those as an
+  // INSERT plus chunked UPDATEs (restore-load.mjs), then load the rewritten file.
+  const conv = await convertFile(join(d.dir, "prod.data.sql"), join(d.dir, "prod.restore.sql"), join(d.dir, "oversized.json"));
+  d.state.loader = conv;
+  d.d1(["--file", join(d.dir, "prod.restore.sql")]);
   d.d1(["--command", "DELETE FROM webmail_sessions;"]);
   const put = [];
   for (const a of prod.attachments) {
@@ -242,7 +264,7 @@ function cmdLoad(d) {
     d.writeJson("tokens.json", d.tokens);
     d.writeJson("state.json", d.state);
   }
-  say(`load ok: schema + data loaded, webmail_sessions wiped, attachments restored=${put.length}, worker ${d.local ? "NOT deployed (local rehearsal)" : "deployed without EMAIL"}`);
+  say(`load ok: schema + data loaded (chunked oversized rows=${conv.chunkedRows}, max statement bytes=${conv.maxStatementBytes}), webmail_sessions wiped, attachments restored=${put.length}, worker ${d.local ? "NOT deployed (local rehearsal)" : "deployed without EMAIL"}`);
 }
 
 async function cmdVerify(d) {
@@ -252,7 +274,18 @@ async function cmdVerify(d) {
   const got = countRows((sql) => d.q(sql));
   for (const t of INCLUDE) ev.tables[t] = { prod: prod.counts[t], drill: got[t], equal: prod.counts[t] === got[t] };
   ev.countsAllEqual = Object.values(ev.tables).every((x) => x.equal);
+  // `prod` above is the snapshot counted from the export file itself. Production may have
+  // grown while the export ran; that is reported, and does not excuse a snapshot mismatch.
   ev.prodMovedDuringExport = prod.prodMoved;
+  ev.growthDuringExport = Object.fromEntries((prod.tablesThatMoved || []).map((t) => [t, (prod.countsAfter?.[t] ?? 0) - (prod.countsBefore?.[t] ?? 0)]));
+  // oversized rows, rewritten into chunks: length, head and tail must match the export text
+  const man = existsSync(join(d.dir, "oversized.json")) ? JSON.parse(readFileSync(join(d.dir, "oversized.json"), "utf8")) : [];
+  let manEqual = 0;
+  for (const m of man) {
+    const r = d.q(`SELECT LENGTH("${m.col}") AS n, SUBSTR("${m.col}", 1, 64) AS h, SUBSTR("${m.col}", -64) AS t FROM "${m.table}" WHERE rowid = ${Number(m.pk)}`)[0];
+    if (r && r.n === m.chars && r.h === m.head && r.t === m.tail) manEqual++;
+  }
+  ev.oversizedColumns = { restoredByChunks: man.length, equal: manEqual, allEqual: manEqual === man.length };
   ev.sessionsAfterWipe = d.q("SELECT COUNT(*) AS n FROM webmail_sessions")[0].n;
   // attachment bytes, read back from the DRILL store and compared to the production hash
   let attEqual = 0;
@@ -299,7 +332,7 @@ async function cmdVerify(d) {
   ev.tokenLeaksInTranscript = leakedTokens(transcript, d.tokens).length;
   d.writeJson("evidence.json", ev);
   say(JSON.stringify(ev, null, 2));
-  const bad = !ev.countsAllEqual || !ev.attachments.allEqual || ev.sessionsAfterWipe !== 0 || ev.uid.reusesAProductionUid_withRestore || !ev.uid.ftsTriggersLive || ev.tokenLeaksInTranscript !== 0;
+  const bad = !ev.countsAllEqual || !ev.oversizedColumns.allEqual || !ev.attachments.allEqual || ev.sessionsAfterWipe !== 0 || ev.uid.reusesAProductionUid_withRestore || !ev.uid.ftsTriggersLive || ev.tokenLeaksInTranscript !== 0;
   if (bad) throw new Error("verify FAILED: see the evidence above (a red result is reported red)");
 }
 
@@ -332,7 +365,7 @@ function cmdDown(d) {
 
 // Rehearsal only: build a LOCAL stand-in for production (never touches Cloudflare), with
 // the shape that matters: a deleted newest message, so sqlite_sequence is above MAX(id).
-function cmdRehearseSeed(d) {
+async function cmdRehearseSeed(d) {
   if (!d.local) throw new Error("rehearse-seed is local only");
   const sub = join(d.dir, "prodlocal");
   mkdirSync(sub, { recursive: true, mode: 0o700 });
@@ -344,6 +377,8 @@ function cmdRehearseSeed(d) {
   const exec = (a) => run(["d1", "execute", "rehearsal-prod-db", "--local", ...a]);
   exec(["--file", join(INBOUND, "schema.sql")]);
   exec(["--command", [
+    // one row over D1's 100 KB statement limit, with newlines, a quote and a second big column
+    "INSERT INTO messages(message_id, subject, body_text, body_html, received_at) VALUES ('mbig','sbig', 'headterm it''s'||char(10)||substr(replace(hex(zeroblob(130000)),'0','q'),1,260000)||char(13)||char(10)||'tailterm', '<p>'||substr(replace(hex(zeroblob(60000)),'0','z'),1,120000)||char(10)||'</p>', 't');",
     "INSERT INTO messages(message_id, subject, received_at) VALUES ('m1','s1','t'),('m2','s2','t'),('m3','s3','t');",
     "DELETE FROM messages WHERE message_id='m3';",
     "INSERT INTO attachments(message_id, filename, mime, size, r2_key, created_at) VALUES ('m1','a.bin','application/octet-stream',16,'rehearsal/att-1','t');",
@@ -358,7 +393,7 @@ function cmdRehearseSeed(d) {
   run(["r2", "object", "put", "rehearsal-prod-att/rehearsal/att-1", "--local", "--file", obj]);
   run(["d1", "export", "rehearsal-prod-db", "--local", "--no-schema", ...exportArgs(), "--output", join(d.dir, "prod.data.sql")]);
   const q = (sql) => { const r = run(["d1", "execute", "rehearsal-prod-db", "--local", "--json", "--command", sql]); const p = JSON.parse(r.out.slice(r.out.indexOf("["))); return p[p.length - 1].results; };
-  const counts = countRows(q);
+  const counts = await exportCounts(join(d.dir, "prod.data.sql"));
   const seq = Object.fromEntries(q("SELECT name, seq FROM sqlite_sequence").map((r) => [r.name, r.seq]));
   const bytes = readFileSync(obj);
   const key = "rehearsal/att-1";

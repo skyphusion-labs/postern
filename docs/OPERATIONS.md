@@ -133,9 +133,17 @@ npx wrangler d1 execute postern --remote --file=schema.sql
 #     them too, so clear the table first or the load fails on a duplicate key.
 npx wrangler d1 execute postern --remote --command "DELETE FROM principals;"
 
-# 3b. Load the data. Each INSERT fires the AFTER INSERT trigger, so
-#     messages_fts is rebuilt as the rows land (no manual rebuild needed).
-npx wrangler d1 execute postern --remote --file=postern-data-YYYYMMDD-HHMM.sql
+# 3b. Rewrite oversized rows, then load. D1 refuses any single statement over 100 KB
+#     (SQLITE_TOOBIG, "statement too long"), and `wrangler d1 export` writes one INSERT
+#     per row however large, so loading the export file directly FAILS on a real mailbox
+#     (measured on a live restore drill, 2026-12-03: 14 of 54,724 `messages` INSERTs were
+#     over 100 KB, the largest 522,490 bytes). The loader rewrites each such row as an
+#     INSERT with the first chunk of each big column plus `UPDATE ... SET col = col || chunk`
+#     statements, every statement at most 90,000 bytes; smaller statements pass through
+#     unchanged. Each UPDATE re-indexes the row, so messages_fts ends matching the full text.
+node scripts/restore-load.mjs postern-data-YYYYMMDD-HHMM.sql postern-data.restore.sql \
+  --manifest postern-oversized.json
+npx wrangler d1 execute postern --remote --file=postern-data.restore.sql
 
 # 3c. Restore the AUTOINCREMENT high-water marks (section 3.2). Without this, new mail
 #     reuses the ids (IMAP UIDs) of mail that was deleted before the backup.
@@ -163,7 +171,7 @@ Then finish the store and the worker:
 - **Verify:** run `inbound/smoke.mjs` (DEPLOY.md section 2). A green run means the
   store reads, sends, threads, and searches again.
 
-A scoped `--no-schema` export loaded into a fresh `schema.sql` store returns every
+A scoped `--no-schema` export converted by the loader and loaded into a fresh `schema.sql` store returns every
 message, and a full-text query matches, because the triggers repopulate `messages_fts`
 as the rows are inserted. The restore drill (3.3) measures all of this and the UID
 behavior below.
@@ -234,6 +242,13 @@ for the drill; Time Travel is never run; `webmail_sessions` is wiped after the l
 are set for every production secret NAME and go to `wrangler secret put` on stdin only; the
 transcript is searched for each value at the end and must hold none; and `down` deletes the
 worker, database, bucket and local files, then reads each back as absent.
+
+The load step runs the loader above, so the drill covers oversized rows. `verify` compares
+the drill counts to the counts read from the export FILE, which is the snapshot that was
+loaded; production can grow while an export runs, so a live count taken before or after
+describes another moment. The growth during the export is reported separately and never
+excuses a mismatch against the snapshot. Every row restored in chunks is also checked by
+length, first 64 and last 64 characters against the export text.
 
 What it reports (the only thing to publish): row counts per table, whether the sampled
 attachment hashes match, HTTP status codes, the UID measurement, and booleans. No
