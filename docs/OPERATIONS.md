@@ -297,8 +297,87 @@ The strongest signal is a real round trip, exactly what `inbound/smoke.mjs`
 asserts: `POST /api/send` a marker message, then poll
 `GET /api/messages?direction=outbound` until the marker appears. Run the smoke on
 a schedule (its outbound leg needs no real inbound mail) and alert if it fails or
-times out. For an **inbound** canary, deliver a message to a watched address and
-poll `GET /api/search?q=` for it (`smoke.mjs --expect-inbound`).
+times out. The smoke's `--expect-inbound` leg is a manual aid, not a canary: it matches a
+word in the subject, so old mail can satisfy it. Use the scheduled canary below.
+
+#### 4.3.1 Inbound MX canary (`inbound-canary.yml`, `inbound/scripts/canary.mjs`)
+
+It answers one question: does mail sent by the repo's **canary-sender Worker** (Cloudflare Email
+Sending, from a separate zone, to the canary address only) still reach the worker and get stored?
+Whether the probe really crosses public MX into Email Routing is not assumed; only the injection
+control (the steps are on #987) shows it. It never calls `/api/send`, so
+an outbound fault does not turn it red and a broken MX or Email Routing rule cannot hide
+behind a working send.
+
+Each run (every 30 minutes):
+
+1. Asks `GET /api/whoami` with the reader token and goes **red before sending** unless the
+   identity reads exactly one address (the canary address), holds exactly `["read"]`, and
+   holds no delegation. A read identity under `AGENT_READ_SCOPE` unset or `estate` reads the
+   whole estate, so mint the canary identity with `"ownRead": true` (SEND-IDENTITIES.md section 10),
+   which pins it to its own address whatever `AGENT_READ_SCOPE` says.
+   Setup must check that the MINT RESPONSE carries `"ownRead": true` before the token goes into
+   the Environment: a worker older than the flag answers 201 and drops it. This check runs on every
+   run, so a later rollback of the worker is a red canary, never a quietly estate-wide token.
+2. Takes the run start from the worker's own `Date` header (no runner clock skew).
+3. Asks the canary-sender Worker (`inbound/canary-sender`, see below; no postern code in the
+   path) to send one probe with subject `postern-canary <32 hex chars from 16 random bytes>`.
+4. Polls `GET /api/messages?direction=inbound` for up to 4 minutes for a row whose subject
+   equals that exact string, whose direction is `inbound`, and whose server `receivedAt` is
+   later than the run start. Old mail, a partial match or an outbound row never passes.
+
+Setup (a GitHub **Environment** named `inbound-canary`, branch policy `main`; repository
+secrets are the wrong place):
+
+| Name | Value |
+|---|---|
+| `POSTERN_CANARY_BASE_URL` | the worker origin |
+| `POSTERN_CANARY_TO` | a dedicated address on your domain that Email Routing delivers to the worker |
+| `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` and `ownRead:true` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
+| `POSTERN_CANARY_SENDER_URL`, `POSTERN_CANARY_SENDER_SECRET` | the canary-sender Worker's `POST /send` URL and its bearer secret. There is no Cloudflare token in CI |
+
+The canary sender (`inbound/canary-sender/`) is a tiny Worker deployed by hand, once. Why a Worker
+and not the Email Sending API: that API permission is account-wide, so a token for it could send as
+every zone enabled for sending, and such a secret in CI would be a spoofing credential. The Worker's
+`send_email` binding is locked (`destination_address` is the canary address, `allowed_sender_addresses`
+is one address on `posterntesting.com`), so a stolen `POSTERN_CANARY_SENDER_SECRET` can only mail the
+canary. Its one route takes only the run nonce (32 lowercase hex), builds the whole message itself, and
+answers a status and a boolean, never an echo. Deploy:
+
+```
+cd inbound/canary-sender
+# 1. in a LOCAL edit of wrangler.jsonc, replace the placeholder canary address in BOTH
+#    destination_address and vars.CANARY_TO (they must be the same single address)
+# 2. Email Sending must be enabled on posterntesting.com (npx wrangler email sending list)
+CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler deploy
+printf %s "$SECRET" | CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put CANARY_SENDER_SECRET
+# 3. put the Worker URL (https://postern-canary-sender.<subdomain>.workers.dev/send) and the same
+#    secret in the inbound-canary Environment as POSTERN_CANARY_SENDER_URL / _SECRET
+```
+
+The committed `wrangler.jsonc` is a template: the operator's deployed copy differs from it in exactly
+two fields, the canary address in `destination_address` and in `vars.CANARY_TO`. Keep your deployed
+copy (with the real address) out of the repository, in your own escrow.
+
+Properties and limits, stated plainly:
+
+- **A missing secret is red**, not a skip, on the home repository.
+- **No Cloudflare token, no delete token, no Email Routing token in CI.** Probe rows pile up in the canary mailbox; remove
+  them with `node inbound/scripts/smoke-debris-sweep.mjs --delete --yes` (a delete-scoped
+  token, run by you). It matches only `postern-canary ` plus 32 lowercase hex characters.
+- **The log prints status codes, counts and the first 8 characters of the nonce.** No address,
+  subject, body or token.
+- **It does not alarm if it stops running.** GitHub disables scheduled workflows on a
+  repository with no activity for 60 days, and an Actions outage skips runs. A dead canary
+  reads like a green one. Look at the run history, or add an outside dead-man check.
+- **Trusted writers.** A holder of `POSTERN_TRANSPORT_TOKEN` or an imap-scoped token can write
+  `direction=inbound` rows directly (`POST /ingest`, `/api/imap/import`). They are trusted
+  parties and the canary accepts that. An outsider can make it green only by delivering real
+  mail through MX, which is a true reading.
+- **One provider, stated.** The probe shares no Postern code with outbound, but a Cloudflare
+  Email Sending outage reads as a false RED, never a false GREEN. Whether the probe crosses public
+  MX into Email Routing is not assumed: break only the canary address's routing and the canary
+  must go red, then restore it (the injection control on #987).
 
 ### 4.4 Logs and capacity (inside)
 

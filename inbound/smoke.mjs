@@ -73,6 +73,8 @@
 //
 // Exit 0 = all asserted checks passed. Non-zero = first failure (printed).
 
+import { describeFailure } from "./smoke-detail.mjs";
+
 let passed = 0;
 
 /*
@@ -245,7 +247,9 @@ function flag(name) {
 function ok(msg) { passed++; console.log(`  ok  ${msg}`); }
 function fail(msg, detail) {
   console.error(`FAIL  ${msg}`);
-  if (detail !== undefined) console.error(typeof detail === "string" ? detail : JSON.stringify(detail, null, 2));
+  // Status and counts only (#987): this log is public, and a whole response can carry
+  // message fields. describeFailure is an allowlist; see smoke-detail.mjs.
+  if (detail !== undefined) console.error(describeFailure(detail));
   process.exit(1);
 }
 function assert(cond, msg, detail) { cond ? ok(msg) : fail(msg, detail); }

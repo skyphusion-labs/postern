@@ -115,6 +115,15 @@ if (doDelete && !deleteToken) {
 const SMOKE_SUBJECT_RE =
   /^(?:Re: )?postern-smoke \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z [0-9a-z]+ (send|attachment|inbound|draft(?: v2)?)$/;
 
+// The inbound canary (#987, inbound/scripts/canary.mjs) leaves ONE inbound row per run in
+// the canary mailbox, subject "postern-canary " plus 32 lowercase hex characters (a
+// 16-byte crypto nonce). The canary holds no delete token by design (C3), so this sweep,
+// run by the operator with a delete-scoped token, is how that debris is removed. Anchored
+// start to end for the same reason as the smoke form above.
+const CANARY_SUBJECT_RE = /^postern-canary [0-9a-f]{32}$/;
+const PROBE_ANCHORS = ["postern-smoke", "postern-canary"];
+const isProbeSubject = (subject) => SMOKE_SUBJECT_RE.test(subject) || CANARY_SUBJECT_RE.test(subject);
+
 async function api(method, path, { token } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
     method,
@@ -135,9 +144,10 @@ async function api(method, path, { token } = {}) {
  */
 async function findCandidates() {
   const seen = new Map();
+  for (const anchor of PROBE_ANCHORS) {
   let cursor;
   for (;;) {
-    const qs = new URLSearchParams({ q: "postern-smoke", field: "subject", mode: "substr", limit: "50" });
+    const qs = new URLSearchParams({ q: anchor, field: "subject", mode: "substr", limit: "50" });
     if (cursor) qs.set("cursor", cursor);
     const res = await api("GET", `/api/search?${qs.toString()}`);
     if (res.status !== 200 || !res.json?.ok) {
@@ -146,7 +156,7 @@ async function findCandidates() {
     for (const hit of res.json.items || []) {
       const m = hit.message;
       if (!m || !m.messageId) continue;
-      if (!SMOKE_SUBJECT_RE.test(m.subject || "")) continue;
+      if (!isProbeSubject(m.subject || "")) continue;
       seen.set(m.messageId, { messageId: m.messageId, subject: m.subject, date: m.date, direction: m.direction });
       if (seen.size >= limit) return [...seen.values()];
     }
@@ -154,6 +164,7 @@ async function findCandidates() {
     // the documented no-more-pages signal (store.ts Page<T> / #497 review).
     cursor = res.json.cursor;
     if (cursor === null || cursor === undefined) break;
+  }
   }
   return [...seen.values()];
 }
