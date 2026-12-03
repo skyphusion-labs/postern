@@ -13,6 +13,11 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- Semantic and hybrid search query Vectorize with high-precision scoring (`returnValues: true`),
+  so approximate scoring no longer drops a vector whose exact cosine ranks in the top 50 (#963, the
+  `ann-miss` verdict). Costs query latency and about 150 KB of returned vectors per query
+  (768 dimensions x 50 x 4 bytes).
+
 ## v1.22.0
 
 MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the
