@@ -13,6 +13,23 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.21.0
+
+MINOR (2026-12-03). An imported message is a private copy of the importer's own history: it is
+visible to its importer only, and it never joins, moves or claims a row it did not create (#1001).
+
+**Upgrade.**
+
+- **Apply migration 0027 before the new Worker runs.** `deploy.yml` does this for you. If you
+  update the Worker by hand, run the migration first; without the `imported_by` column the new
+  code cannot read the store.
+- The IMAP door image changes (`imap/posternimap/mailbox.py`): roll it on this tag.
+- **Behavior change:** the To, Cc and Bcc addresses of an imported message no longer see it. A
+  real SMTP reply to an imported message starts a new thread for the importer.
+- **Imports made before this release are not changed.** They keep the delivered set they were
+  stored with. Postern cannot tell every old import from real mail, and narrowing an old row can
+  remove a real message from a reader, so there is no automatic backfill.
+
 - **An imported message is visible to its importer only** (postern#1001). `POST /api/imap/import`
   and the IMAP door APPEND store a copy of the caller's own history, so the row is delivered to
   the importer and to nobody else, in every folder and for a bare or display-name From. The To,
