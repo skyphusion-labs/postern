@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Postern inbound MX canary (#987, section 4 of #980).
 //
-// Question it answers: does mail from OUTSIDE our Cloudflare account, resolved through
-// public MX, still reach the worker and get stored? It is deliberately independent of the
+// Question it answers: does mail sent by Cloudflare Email Sending from a separate zone (the
+// account may be the same one as the worker's) reach the worker and get stored? That the
+// probe really crosses public MX is shown only by the injection control on #987, not assumed.
+// It is deliberately independent of the
 // outbound path: it never calls POST /api/send, so an outbound fault cannot turn it red
 // and a broken MX or Email Routing rule cannot hide behind a working send (threat model
 // TM-PN1203-ERNST C2).
@@ -72,7 +74,8 @@ export const nonceTag = (nonce) => nonce.slice(0, 8);
 export function whoamiProblem(body, address) {
   if (!body || body.ok !== true) return "whoami-not-ok";
   const scope = body.identityScope;
-  if (!scope || scope.kind !== "member") return `identity-scope-${typeof scope?.kind === "string" ? scope.kind : "missing"}`;
+  // Only a known kind is named; any other string from the body prints as "unknown" (C4).
+  if (!scope || scope.kind !== "member") return `identity-scope-${scope?.kind === "estate" ? "estate" : scope?.kind === undefined ? "missing" : "unknown"}`;
   const addrs = Array.isArray(scope.addresses) ? scope.addresses : [];
   const want = String(address).trim().toLowerCase();
   if (addrs.length !== 1 || String(addrs[0]).trim().toLowerCase() !== want) return "identity-scope-not-the-canary-address";

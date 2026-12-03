@@ -179,8 +179,10 @@ word in the subject, so old mail can satisfy it. Use the scheduled canary below.
 
 #### 4.3.1 Inbound MX canary (`inbound-canary.yml`, `inbound/scripts/canary.mjs`)
 
-It answers one question: does mail from **outside your Cloudflare account**, resolved
-through public MX, still reach the worker and get stored? It never calls `/api/send`, so
+It answers one question: does mail sent by **Cloudflare Email Sending from a separate zone**
+(which may be in the same Cloudflare account as the worker) still reach the worker and get
+stored? Whether the probe really crosses public MX into Email Routing is not assumed; only the
+injection control (the steps are on #987) shows it. It never calls `/api/send`, so
 an outbound fault does not turn it red and a broken MX or Email Routing rule cannot hide
 behind a working send.
 
@@ -215,7 +217,7 @@ secrets are the wrong place):
 Properties and limits, stated plainly:
 
 - **A missing secret is red**, not a skip, on the home repository.
-- **No delete token, no Cloudflare token.** Probe rows pile up in the canary mailbox; remove
+- **No delete token and no Email Routing token; one Cloudflare token that can only send.** Probe rows pile up in the canary mailbox; remove
   them with `node inbound/scripts/smoke-debris-sweep.mjs --delete --yes` (a delete-scoped
   token, run by you). It matches only `postern-canary ` plus 32 lowercase hex characters.
 - **The log prints status codes, counts and the first 8 characters of the nonce.** No address,

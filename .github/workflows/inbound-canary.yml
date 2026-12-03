@@ -2,8 +2,10 @@ name: inbound-canary
 
 # Scheduled inbound MX canary (#987, section 4 of #980; threat model TM-PN1203-ERNST C1-C4).
 #
-# It answers ONE question: does mail from OUTSIDE our Cloudflare account, resolved through
-# public MX, still reach the worker and get stored? It never calls /api/send, so it is
+# It answers ONE question: does mail sent by Cloudflare Email Sending from a separate zone
+# (posterntesting.com, in the same Cloudflare account as the worker) reach the worker and get
+# stored? Whether the probe truly crosses public MX into Email Routing is NOT assumed: only
+# the injection control on #987 shows it. It never calls /api/send, so it is
 # independent of the outbound smoke (smoke-staging.yml): an outbound fault does not turn it
 # red, and a broken MX or Email Routing rule does not hide behind a working send.
 #

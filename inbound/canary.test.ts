@@ -145,6 +145,20 @@ describe("run(): the whole decision path with injected IO", () => {
     expect(log).toContain("identity-scope-estate");
   });
 
+  it("C4: an unknown identityScope.kind from the body is printed as unknown, never as the string", async () => {
+    const LONG = "ATTACKER-CONTROLLED-" + "x".repeat(250);
+    let sent = 0;
+    const { code, log } = await drive({
+      get: async () => ({ ...goodWho, json: { ...goodWho.json, identityScope: { kind: LONG } } }),
+      sendProbe: async () => { sent++; return SENT_OK; }, sleep: async () => {}, now: clock(),
+    });
+    expect(code).toBe(1);
+    expect(sent).toBe(0);
+    expect(log).toContain("identity-scope-unknown");
+    expect(log).not.toContain("ATTACKER");
+    expect(canary.whoamiProblem({ ...goodWho.json, identityScope: { kind: LONG } }, ADDR)).toBe("identity-scope-unknown");
+  });
+
   it("RED when the worker gives no usable Date header", async () => {
     const { code } = await drive({ get: async () => ({ ...goodWho, date: null }), sendProbe: async () => SENT_OK, sleep: async () => {}, now: clock() });
     expect(code).toBe(1);

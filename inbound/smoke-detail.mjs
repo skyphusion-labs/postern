@@ -3,14 +3,17 @@
 // response can carry message fields (subject, addresses, ids). describeFailure() is an
 // ALLOWLIST projection of a failure detail: numbers and booleans pass, a string passes
 // only when it is a fixed worker error code (E_...) or a semver-looking version, an
-// array becomes its length, and every other string becomes its length. Keys are kept so
-// the shape of the failure stays readable; values that could be mail content are not.
+// array becomes its length, and every other string becomes its length. A key is printed
+// only when it is a known structural name (KEYS below); any other key, which could be an
+// address or an id, prints as key_<n>. Values that could be mail content are never printed.
 //
 // Pure, no I/O: it is unit-tested in smoke-detail.test.ts.
 
 const CODE_RE = /^E_[A-Z0-9_]{1,64}$/;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,32})?$/;
 const MAX_DEPTH = 3;
+const KEYS = new Set(["status", "ok", "error", "code", "version", "json", "items", "total", "count", "message",
+  "messages", "waitedMs", "got", "direction", "identityScope", "kind", "capabilities", "detail", "field", "hint"]);
 
 function project(value, depth) {
   if (value === null || value === undefined) return value ?? null;
@@ -24,7 +27,8 @@ function project(value, depth) {
   if (typeof value === "object") {
     if (depth >= MAX_DEPTH) return "<object>";
     const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = project(v, depth + 1);
+    let n = 0;
+    for (const [k, v] of Object.entries(value)) out[KEYS.has(k) ? k : `key_${n++}`] = project(v, depth + 1);
     return out;
   }
   return `<${typeof value}>`;
