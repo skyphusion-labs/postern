@@ -626,6 +626,7 @@ class PosternAccount:
             organize_refusal=self._organize_refusal(),
             identity=self._imap_identity(),
             draft_revisions=self._draft_revisions,
+            bcc_viewer=self._viewer if scoped else None,
         )
 
     def _folder_for(self, name: str) -> Optional[_Folder]:

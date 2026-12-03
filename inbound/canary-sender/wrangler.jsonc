@@ -1,0 +1,32 @@
+{
+  // Postern canary sender (#987). Deploy BY HAND from this file (see docs/OPERATIONS.md 4.3.1):
+  //   cd inbound/canary-sender && npx wrangler deploy
+  //   printf %s "$SECRET" | npx wrangler secret put CANARY_SENDER_SECRET
+  // The account comes from CLOUDFLARE_ACCOUNT_ID in the environment; it is never written here.
+  // Before deploying, replace the canary address placeholder below (destination_address AND
+  // vars.CANARY_TO, which must be the same single address) in a local edit. A test checks the
+  // two locks, that the vars equal them, and that the placeholder is the only thing to change.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "postern-canary-sender",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-05-05",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+
+  // The two locks. This binding can mail ONE address, from ONE address. Nothing the caller
+  // sends can change either, so a stolen CANARY_SENDER_SECRET can only mail the canary.
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "destination_address": "canary@REPLACE-WITH-CANARY-DOMAIN.example",
+      "allowed_sender_addresses": ["canary-probe@posterntesting.com"]
+    }
+  ],
+
+  // Must equal the locks above (a test checks it). The secret CANARY_SENDER_SECRET is set with
+  // `wrangler secret put` and never lives in this file.
+  "vars": {
+    "CANARY_TO": "canary@REPLACE-WITH-CANARY-DOMAIN.example",
+    "CANARY_FROM": "canary-probe@posterntesting.com"
+  }
+}

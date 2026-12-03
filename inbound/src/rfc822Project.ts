@@ -347,6 +347,12 @@ export async function renderRfc822Projection(input: ProjectInput): Promise<Uint8
   return cat([u(env.join(NL) + NL + NL), wrapMultipart(boundary, parts)]);
 }
 
+/** Octets the Bcc header line adds to a projection (line plus CRLF), 0 when there is no Bcc.
+ *  A view that omits the Bcc line is smaller by exactly this much; same encoder as the render. */
+export function bccHeaderBytes(bcc: string | null | undefined): number {
+  return bcc ? u(`Bcc: ${encodeAddressHeader(bcc)}${NL}`).byteLength : 0;
+}
+
 /** Projected RFC822 byte length for SIZE / D1 cache. */
 export async function projectRfc822Size(input: ProjectInput): Promise<number> {
   return (await renderRfc822Projection(input)).byteLength;
