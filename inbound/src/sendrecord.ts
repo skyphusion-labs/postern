@@ -229,13 +229,13 @@ export function classifyDispatchError(err: unknown): { state: "failed" | "unknow
   return { state: refused || CERTAIN_REFUSALS.has(code) ? "failed" : "unknown", code };
 }
 
-/** One record, readable only by the credential that made the send. Anything else, a foreign
+/** One record, readable only by the credential that made the send, and only inside the retention window. Anything else, a foreign
  *  id included, is null: the caller answers the same 404 as for an id that does not exist. */
 export async function readForCredential(env: Env, id: string, credential: string | null): Promise<SendRecordView | null> {
   if (credential === null || !/^snd_[0-9a-f]{32}$/.test(id)) return null;
   const cred = await sha256Hex(credential);
-  const row = await env.DB.prepare(`SELECT * FROM send_records WHERE id = ? AND cred = ?`)
-    .bind(id, cred)
+  const row = await env.DB.prepare(`SELECT * FROM send_records WHERE id = ? AND cred = ? AND created_at >= ?`)
+    .bind(id, cred, new Date(Date.now() - SEND_RECORD_TTL_MS).toISOString())
     .first<Row>();
   return row ? view(row) : null;
 }

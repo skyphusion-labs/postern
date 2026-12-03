@@ -92,7 +92,13 @@ export class RelayTransport implements Transport {
     if (res.status >= 500) {
       throw new RelayError("E_DELIVERY_FAILED", `relay upstream send failed (${res.status}): ${detail}`);
     }
-    throw new RelayError("E_VALIDATION_ERROR", `relay rejected the message (${res.status}): ${detail}`);
+    if (res.status === 400) {
+      throw new RelayError("E_VALIDATION_ERROR", `relay rejected the message (${res.status}): ${detail}`);
+    }
+    // Any other 4xx (403, 404, 408, 409, 429, ...) may come from an intermediary in front of
+    // the relay, so it does NOT prove the relay refused before accepting. The send record
+    // reads E_DELIVERY_FAILED as unknown, never as a certain refusal (#986).
+    throw new RelayError("E_DELIVERY_FAILED", `relay answered ${res.status}: ${detail}`);
   }
 }
 

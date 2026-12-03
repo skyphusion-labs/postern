@@ -886,8 +886,8 @@ sent, so the dedupe is ours, in D1. Measured 2026-12-03 against `@cloudflare/wor
   `E_IDEMPOTENCY_MISMATCH`, no dispatch, and the first record is not returned.
 - **Retention: 14 days.** Rows older than that are pruned on the next claim; after that the
   same key is a NEW send.
-- **Read: `GET /api/sends/{sendId}`**, scope `send`, owner-only (keyed on the credential,
-  not the From). Another credential's id, an unknown id and a malformed one are the same 404.
+- **Read: `GET /api/sends/{sendId}`**, scope `send`, readable only by the credential that made the send (keyed on the credential,
+  not the From), and only within the 14-day retention. Another credential's id, an unknown id and a malformed one are the same 404.
   There is no list and no lookup by key. The row holds ids, state, a count of recipients,
   a fixed `E_*` code and timestamps; never an address, subject, body, raw error text or the
   key itself (only a hash).

@@ -785,12 +785,15 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         }));
         // #740 S3: the same quote scope and audit the send and reply routes use.
         const draftQuote = await quoteScope(env, resolution);
+        // A key needs a credential to own it. A session with no principal has none, so its
+        // draft sends keyless, as it did before the send record existed (#986).
+        const draftKey = callerOf(resolution).credential === null ? {} : { idempotencyKey: `draft:${id}:${draft.updatedAt}` };
         let result;
         if ((draft.composeMode === "reply" || draft.composeMode === "replyAll") && draft.sourceMessageId) {
           result = await reply(env, {
             messageId: draft.sourceMessageId,
             mode: draft.composeMode,
-            idempotencyKey: `draft:${id}:${draft.updatedAt}`,
+            ...draftKey,
             quoteOriginal: true,
             text: draft.bodyText ?? undefined,
             html: draft.bodyHtml ?? undefined,
@@ -804,7 +807,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
             cc: draft.cc ? splitRecipientInput(draft.cc) : undefined,
             bcc: draft.bcc ? splitRecipientInput(draft.bcc) : undefined,
             subject: draft.subject ?? "",
-            idempotencyKey: `draft:${id}:${draft.updatedAt}`,
+            ...draftKey,
             text: draft.bodyText ?? undefined,
             html: draft.bodyHtml ?? undefined,
             attachments,
@@ -815,7 +818,13 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         }
         // Delete only after dispatch + sent-copy storage succeeds. Every validation,
         // transport, or storage failure leaves the draft and staged bytes retryable.
-        await store.deleteDraft(env, id, identity);
+        // The provider has already accepted, so a failed delete must not turn into an error
+        // answer: log it and still return the sendId (#986).
+        try {
+          await store.deleteDraft(env, id, identity);
+        } catch (e) {
+          console.error("draft send: delete after dispatch failed", e instanceof Error ? e.name : "error");
+        }
         return json({ ok: true, ...result });
       }
       const attachmentListMatch = /^\/([^/]+)\/attachments$/.exec(suffix);
