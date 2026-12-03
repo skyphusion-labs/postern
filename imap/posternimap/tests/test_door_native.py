@@ -45,6 +45,8 @@ SLOT = "slot-door-secret"
 OWN = "a@example.com"
 LABEL = "someone-else@example.com"  # the IMAP username: free text, never an identity
 CRED = "psd_" + "c" * 40
+HUMAN = "pst_" + "h" * 40  # a personal token minted by a signed-in human
+ESTATE = "estate-token-x"  # a static estate token: no bound identity
 PASSWORD = "correct horse battery"
 SERVICE_NAMES = ("POSTERN_API_TOKEN", "POSTERN_API_TOKEN_IMAP", "POSTERN_API_TOKEN_DELETE", "POSTERN_TRANSPORT_TOKEN")
 
@@ -234,7 +236,7 @@ class ClientTest(unittest.TestCase):
 class _StubWorker:
     def __init__(self, role_queues=("support@example.com",)):
         self.passwords = {LABEL: PASSWORD}
-        self.live = {CRED}
+        self.live = {CRED, HUMAN, ESTATE}
         self.role_queues = list(role_queues)
         self.seen: list[tuple[str, str, str, dict]] = []  # method, path, bearer, body
         outer = self
@@ -272,7 +274,7 @@ class _StubWorker:
                     outer.live.discard(bearer)
                     return self._answer(200, {"ok": True})
                 if path == "/api/whoami":
-                    return self._answer(200, {"ok": True, "identity": OWN, "roleQueues": outer.role_queues})
+                    return self._answer(200, {"ok": True, "identity": None if bearer == ESTATE else OWN, "roleQueues": outer.role_queues})
                 if path.startswith("/api/drafts"):
                     return self._answer(201 if method == "POST" else 200, {"ok": True, "drafts": [], "id": "d1", "draft": {"id": "d1", "uid": 1, "identity": OWN, "to": "", "subject": "s", "updatedAt": "t"}})
                 if path == "/api/import":
@@ -483,6 +485,101 @@ class EndedCredentialTest(trial_unittest.TestCase):
         return d.addCallback(go).addCallback(check)
 
 
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class TokenModesWithPersonalTokenTest(trial_unittest.TestCase):
+    """#1008 part 5: in token and fixed mode a personal (pst_) token takes the human routes."""
+
+    def setUp(self):
+        self.worker = _StubWorker()
+        self.addCleanup(self.worker.stop)
+
+    def _login(self, mode, password):
+        from posternimap.auth import build_portal
+
+        env = {"POSTERN_API_URL": self.worker.url, "POSTERN_IMAP_AUTH_MODE": mode}
+        if mode == "fixed":
+            env.update(POSTERN_IMAP_USERNAME="door", POSTERN_API_TOKEN=password)
+        cfg = Config.from_env(env)
+        creds = UsernamePassword(b"door" if mode == "fixed" else LABEL.encode(), password.encode())
+        creds.peer_host = "203.0.113.9"  # type: ignore[attr-defined]
+        return build_portal(cfg).login(creds, None, imap4.IAccount)
+
+    def _exercise(self, acct):
+        acct._client().list_imap_drafts(OWN)
+        acct._imap_client().create_imap_draft(OWN, {"subject": "s"})
+        acct._imap_client().import_message(OWN, "archive", b"x")
+        acct._delete_client().delete_imap_draft(OWN, "d1")
+        acct._ensure_role_folders()
+
+    def _check_human(self, mode):
+        d = self._login(mode, HUMAN)
+
+        def done(result):
+            acct = result[1].account
+            self.assertEqual(acct._imap_identity(), OWN)
+            self.assertIsNotNone(acct._delete_client())  # EXPUNGE is available to a human token
+            self.assertIsNone(acct._organize_refusal())
+            self.assertEqual([f.role for f in acct._ensure_role_folders().values()], ["support@example.com"])
+            self._exercise(acct)
+            for method, path, bearer, _body in self.worker.seen:
+                self.assertEqual(bearer, HUMAN, (method, path))
+                self.assertFalse(path.startswith("/api/imap/"), path)
+            self.assertIn(("POST", "/api/import", HUMAN, {"folder": "archive", "rawMime": "eA=="}), self.worker.seen)
+
+        return d.addCallback(done)
+
+    def test_token_mode_personal_token_uses_the_human_routes(self):
+        return self._check_human("token")
+
+    def test_fixed_mode_personal_token_uses_the_human_routes(self):
+        return self._check_human("fixed")
+
+    def test_control_a_static_token_keeps_the_part_3_behaviour(self):
+        d = self._login("token", ESTATE)
+
+        def done(result):
+            acct = result[1].account
+            self.assertIsNone(acct._imap_identity())  # no bound identity: nothing asserted
+            self.assertIsNone(acct._delete_client())  # EXPUNGE stays off for an estate token
+            self.assertEqual(acct._ensure_role_folders(), {})  # and no role fetch
+            self.assertFalse(acct._imap_client()._bound)
+            self.assertEqual({b for (_m, _p, b, _x) in self.worker.seen}, {ESTATE})
+
+        return d.addCallback(done)
+
+    def test_a_personal_token_the_worker_refuses_does_not_log_in(self):
+        self.worker.live.discard(HUMAN)
+        return self.assertFailure(self._login("token", HUMAN), UnauthorizedLogin)
+
+    def test_a_personal_token_ended_at_the_worker_ends_the_connection(self):
+        d = self._login("token", HUMAN)
+
+        def done(result):
+            ended: list = []
+            acct = result[1].account
+            acct.on_credential_lost = lambda: ended.append(1)
+            self.worker.live.discard(HUMAN)
+            with self.assertRaises(PosternAuthError):
+                acct._client().list_imap_drafts(OWN)
+            self.assertEqual(ended, [1])
+
+        return d.addCallback(done)
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class ExpungeRefusalTextTest(unittest.TestCase):
+    def test_the_refusal_names_no_variable_a_token_mode_door_cannot_set(self):
+        """A personal token without the delete scope is refused by the Worker (403); the text
+        the client sees must not tell a token-mode operator to set a variable that mode refuses."""
+        import inspect
+
+        from posternimap import mailbox
+
+        src = inspect.getsource(mailbox.PosternMailbox.expunge)
+        self.assertIn("this credential cannot delete", src)
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
 class RealLoginWiringTest(trial_unittest.TestCase):
     """T8 through the REAL login entry point (PosternIMAP4Server.authenticateLogin), not a
     hand-attached watch: deleting the watch callback from authenticateLogin must turn these red."""

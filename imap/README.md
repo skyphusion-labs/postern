@@ -160,6 +160,10 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   door revokes the credential. A user with more than 20 open connections sees the oldest
   drop and reconnect. Without the slot, `native` is unchanged. **Upgrade:** to adopt it,
   set `POSTERN_API_TOKEN_DOOR` and unset the four secrets above in one change.
+- **Personal tokens in `token` / `fixed` mode (#1008).** A personal token (`pst_`, minted in
+  webmail) takes the same human routes as a door credential: Drafts and APPEND without an
+  asserted identity, EXPUNGE and flag writes with its own caps, role queues from its own
+  `/api/whoami`. A static estate token keeps the narrower behaviour described above.
 
 `native` is stdlib-only (urllib). `ldap` needs the pure-Python `ldap3`
 (`pip install -e '.[ldap]'`) and `system` needs `python-pam`
