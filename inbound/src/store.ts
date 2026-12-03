@@ -3620,15 +3620,54 @@ async function semanticSearchWithFreshMail(env: Env, q: SearchQuery): Promise<Pa
   const since = await indexProcessedUpToMs(env);
   if (since === null) return page;
 
-  const res = await env.DB.prepare(
-    `SELECT m.message_id FROM messages m
-      WHERE m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)
-        AND m.message_id IN (SELECT message_id FROM vector_ledger WHERE upserted_ms > ?)
-      ORDER BY m.date DESC, m.id DESC LIMIT ?`,
-  )
-    .bind(ftsExpr, since, FRESH_FTS_CAP + 1)
-    .all<{ message_id: string }>();
-  const rows = res.results ?? [];
+  // The candidate query carries the caller's SCOPE (as ftsSearch does), so the cap counts only
+  // rows this caller may see: `capped`, the time taken and whether their own fresh hit makes
+  // the page never depend on other members' mail (ernst, REV-PN1203D-1033). inSemanticScope
+  // below stays as the second gate on the hydrated rows.
+  const accountViewer = q.viewer?.trim().toLowerCase() || undefined;
+  const recipientViewer = q.to?.trim().toLowerCase() || undefined;
+  const sp = seenProjection(seenKey(q));
+  const binds: unknown[] = [ftsExpr];
+  const where: string[] = ["m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"];
+  const rv = accountViewer
+    ? accountWhere(accountViewer, q.direction, q.lens, recipientViewer)
+    : recipientWhere(recipientViewer, q.direction, q.lens);
+  if (rv.membership) {
+    where.push(rv.membership);
+    binds.push(...rv.membershipBinds);
+  }
+  const bccGuard = bccToGuard(q);
+  if (bccGuard) {
+    where.push(bccGuard.sql);
+    binds.push(...bccGuard.binds);
+  }
+  if (q.from) {
+    where.push("lower(m.from_addr) LIKE ? ESCAPE '\\'");
+    binds.push(escapeLikePattern(q.from.toLowerCase()));
+  }
+  if (rv.direction) {
+    where.push(rv.direction);
+    binds.push(...rv.directionBinds);
+  }
+  pushCommonSearchFilters(where, binds, q, { seenExpr: sp.expr, seenBinds: sp.binds });
+  where.push("m.message_id IN (SELECT message_id FROM vector_ledger WHERE upserted_ms > ?)");
+  binds.push(since, FRESH_FTS_CAP + 1);
+  let rows: { message_id: string }[];
+  try {
+    const res = await env.DB.prepare(
+      `SELECT m.message_id FROM messages m WHERE ${where.join(" AND ")} ORDER BY m.date DESC, m.id DESC LIMIT ?`,
+    )
+      .bind(...binds)
+      .all<{ message_id: string }>();
+    rows = res.results ?? [];
+  } catch {
+    // The keyword pass is an addition: its failure must not take the vector answer with it.
+    return {
+      ...page,
+      complete: false,
+      degraded: [page.degraded, "the keyword pass over mail the semantic index has not processed yet failed"].filter(Boolean).join("; "),
+    };
+  }
   const capped = rows.length > FRESH_FTS_CAP;
   const ids = rows.slice(0, FRESH_FTS_CAP).map((r) => r.message_id);
   if (ids.length === 0) return page;

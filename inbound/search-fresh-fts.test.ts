@@ -126,6 +126,11 @@ describe("semantic search adds keyword hits for mail the index has not processed
     const p = await s.find(ALICE);
     expect(JSON.stringify(p)).not.toMatch(/processedUpTo|processedUpToMs|upserted/);
     expect(typeof p.items[0].indexPending).toBe("boolean");
+    // The EXACT key set of the page and of each hit: any added field (a processing point under
+    // any name) fails here, which a name list or a digit regex cannot promise.
+    expect(Object.keys(p).sort()).toEqual(["complete", "cursor", "items"]);
+    expect(Object.keys(p.items[0]).sort()).toEqual(["indexPending", "message"]);
+    expect(JSON.stringify(p)).not.toMatch(/\d{12,}/);
   });
 
   it("the other scope filters apply too: a mailbox the caller did not ask for is not added", async () => {
@@ -174,5 +179,57 @@ describe("semantic search adds keyword hits for mail the index has not processed
     await s.put("a1@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
     s.v.processNone();
     expect((await s.find(ALICE)).items).toEqual([]);
+  });
+
+  // ernst REV-PN1203D-1033 #1: the cap counts only rows the CALLER may see.
+  const many = async (s: Awaited<ReturnType<typeof setup>>, n: number) => {
+    for (let i = 0; i < n; i++) await s.put(`bob${i}@x`, BOB, "Zebra migration budget", `the zebra migration budget line ${i}`);
+  };
+  it("the cap oracle: Alice with no match reads the same complete whether Bob has 50 or 51 fresh matches", async () => {
+    const at50 = await setup();
+    await many(at50, 50);
+    at50.v.processNone();
+    const a50 = await at50.find(ALICE);
+    const at51 = await setup();
+    await many(at51, 51);
+    at51.v.processNone();
+    const a51 = await at51.find(ALICE);
+    expect([a50.items.length, a50.complete]).toEqual([0, true]);
+    expect([a51.items.length, a51.complete]).toEqual([0, true]);
+    expect(a51).toEqual(a50);
+  });
+
+  it("Alice's own fresh hit survives 50 newer fresh matches of Bob's, and the page says complete", async () => {
+    const s = await setup();
+    await s.put("a1@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
+    await many(s, 51);
+    s.v.processNone();
+    const p = await s.find(ALICE);
+    expect(ids(p)).toEqual(["a1@x"]);
+    expect(p.complete).toBe(true);
+  });
+
+  // ernst REV-PN1203D-1033 #3: the agent guard (#853) applies to the fresh pass.
+  it("a message hidden from a guarded agent is not added, though unprocessed and matching", async () => {
+    const s = await setup();
+    await s.put("a1@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
+    s.v.processNone();
+    const guard = { agent: "agent-x", held: [] as string[] };
+    const open = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 10, agentGuard: guard });
+    expect(ids(open)).toEqual(["a1@x"]); // CONTROL: no mark, the guard hides nothing
+    const row = s.raw.prepare("SELECT message_id, thread_id FROM messages WHERE message_id = 'a1@x'").get() as { message_id: string; thread_id: string | null };
+    s.raw.prepare("INSERT INTO delegation_exclusions (id, thread_id, address, created_by, created_at) VALUES ('x1', ?, ?, 'p', '2026-01-01T00:00:00.000Z')").run(row.thread_id ?? row.message_id, ALICE);
+    const hidden = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 10, agentGuard: guard });
+    expect(hidden.items).toEqual([]);
+  });
+
+  it("a failing candidate query degrades the page, it does not fail the search", async () => {
+    const s = await setup();
+    await s.put("a1@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
+    s.v.processNone();
+    s.raw.exec("DROP INDEX IF EXISTS idx_vector_ledger_upserted; ALTER TABLE vector_ledger RENAME TO vector_ledger_gone");
+    const p = await s.find(ALICE);
+    expect(p.complete).toBe(false);
+    expect(p.degraded).toMatch(/keyword pass/);
   });
 });

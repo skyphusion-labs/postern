@@ -393,8 +393,11 @@ scored one, never listed twice. These hits pass through exactly the same viewer,
 `from`, Bcc, mailbox, date, attachment and `seen` rules as the vector hits, so a member sees
 only their own. The index's processing point is estate-wide and is NEVER returned: `indexPending`
 is a boolean on a hit the caller may already see, and a response with none says nothing about
-the index or about other mailboxes. `limit` still bounds the answer (fresh hits take at most
-half of it); anything left off sets `complete: false` with a `degraded` reason. The default mode
+the index or about other mailboxes. The candidate query carries the caller's own scope, so its 50-row cap counts only mail the caller may see and
+`complete` never depends on other members' mail. `limit` still bounds the answer (fresh hits take at most
+half of it); anything left off sets `complete: false` with a `degraded` reason, as does a failure of the
+keyword pass (the vector answer is still returned). The accepted cost of the boolean: `indexPending` on
+your own hit stops showing when the index passes that message. The default mode
 (`fts`) is unchanged, and `hybrid` already carries a keyword half, so it is unchanged too. The
 pass is skipped, with no error, when the binding reports no processing point. The processing
 point is read with one `describe()` per Worker instance per 10 seconds. The `search-debug` route
