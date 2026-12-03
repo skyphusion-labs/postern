@@ -323,8 +323,16 @@ class PosternClient:
         headers: Optional[Mapping[str, str]] = None,
         attachments: Optional[Sequence[OutboundAttachment]] = None,
         forward_message_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
-        """POST /api/send. Returns the SendResult ({messageId, threadId, from, ...}).
+        """POST /api/send. Returns the SendResult ({messageId, threadId, from, sendId, state, ...}).
+
+        `idempotency_key` (1-128 chars of A-Z a-z 0-9 . _ : -) makes a retry safe: the same
+        key from the same credential and From reconciles to ONE send record and never
+        dispatches twice. A 409 E_SEND_OUTCOME_UNKNOWN means the first attempt may have been
+        sent: read it with `get_send`, and send again only with a NEW key. `threadId` is None
+        and `sentCopy` False when the provider accepted the send but the Sent copy was not
+        saved (the mail WAS sent).
 
         `from` is the address the worker actually used. A bound identity overrides
         `from_addr`, so read this field rather than assuming the address you passed.
@@ -353,6 +361,8 @@ class PosternClient:
             body["attachments"] = _attachment_list(attachments)
         if forward_message_id is not None:
             body["forwardMessageId"] = forward_message_id
+        if idempotency_key is not None:
+            body["idempotencyKey"] = idempotency_key
         return self._json("POST", "/api/send", body=body)
 
     def reply(
@@ -367,8 +377,11 @@ class PosternClient:
         mode: Optional[str] = None,
         quote_original: Optional[bool] = None,
         attachments: Optional[Sequence[OutboundAttachment]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """POST /api/reply to a stored message. Returns the SendResult.
+
+        `idempotency_key` works exactly as on `send`.
 
         `from` in the result is the address the worker actually used. A bound
         identity overrides `from_addr`.
@@ -395,7 +408,19 @@ class PosternClient:
             body["quoteOriginal"] = quote_original
         if attachments is not None:
             body["attachments"] = _attachment_list(attachments)
+        if idempotency_key is not None:
+            body["idempotencyKey"] = idempotency_key
         return self._json("POST", "/api/reply", body=body)
+
+    def get_send(self, send_id: str) -> dict[str, Any]:
+        """GET /api/sends/{sendId}: the durable record of one send (#986).
+
+        Returns {state: pending|accepted|failed|unknown, messageId, providerMessageId,
+        threadId, sentCopy, attempts, errorCode, recipientCount, createdAt, updatedAt}.
+        Only the credential that made the send can read it; any other id is the same 404.
+        It holds no address, subject or body.
+        """
+        return self._json("GET", f"/api/sends/{_quote_id(send_id)}")
 
     # --- read half ----------------------------------------------------------
 

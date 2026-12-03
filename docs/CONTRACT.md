@@ -843,12 +843,56 @@ R2 bytes under `drafts/<draft-id>/...`. It shares send's hard caps (20 parts,
 25 MiB decoded total). A failed draft send leaves the draft and staged bytes
 unchanged; deletion occurs only after dispatch and Sent-copy storage succeed.
 
-**Draft-send idempotency.** Delivery is at-least-once, not exactly-once. A
-confirmed success deletes the draft, so later retries do not resend; failures
-preserve it. A crash after provider acceptance but before draft deletion, or two
-concurrent sends racing before deletion, can still duplicate delivery. Clients
-must suppress concurrent submits. A durable send claim/general idempotency key is
-the separate C2 follow-up.
+**Draft-send idempotency.** A draft send is recorded like any other send (below), keyed
+`draft:<draftId>:<draft updatedAt>` under the caller's own owner, so two concurrent sends of
+one draft dispatch once, and an edited draft is a new send. Once the provider accepts, the
+draft is deleted even if the Sent copy could not be saved (the mail was sent).
+
+### 4.x Durable send record (#986)
+
+Every send, reply and draft send writes a row to `send_records` as `pending` BEFORE the
+provider is called, and fails closed (503, nothing dispatched) if that row cannot be
+written. The answer to a send carries `sendId` (random, server-minted; neither the
+Message-ID nor the key), `state: "accepted"`, `sentCopy` and `replayed`.
+
+**Provider idempotency: none.** The Cloudflare `send_email` binding takes no idempotency
+key (`EmailSendResult` is only `{ messageId }`) and the relay keeps no record of what it
+sent, so the dedupe is ours, in D1. Measured 2026-12-03 against `@cloudflare/workers-types`
+5.20261121.1.
+
+| state | meaning | a retry with the same key |
+|---|---|---|
+| `pending` | claimed, provider not answered | 409 `E_SEND_IN_PROGRESS`, no dispatch |
+| `accepted` | the provider took it | 200, the original result, `replayed: true`, no dispatch |
+| `failed` | refused, CERTAINLY before acceptance | re-claims the record (same Message-ID, `attempts` + 1) and dispatches once |
+| `unknown` | may have been sent | 409 `E_SEND_OUTCOME_UNKNOWN`, no dispatch. Send again only with a NEW key |
+
+- `failed` only for a `MailboxError`, a relay 400/401/413, or a provider code in
+  {`E_VALIDATION_ERROR`, `E_FIELD_MISSING`, `E_PAYLOAD_TOO_LARGE`, `E_CONTENT_TOO_LARGE`,
+  `E_SEND_AS_UNSUPPORTED`, `E_RATE_LIMIT_EXCEEDED`}. Every other dispatch error is
+  `unknown`, and so is a `pending` row older than 120 s. Nothing (no cron, sweeper or
+  restore) dispatches from a stored record.
+- `accepted` is written the moment the provider answers, independent of the Sent-copy save.
+  If that save fails the send is still `accepted` and answers 200 with `sentCopy: false`
+  and `threadId: null`. No path answers 5xx once the provider has accepted.
+- **Key.** Optional body field `idempotencyKey` on `/api/send`, `/send`, `/api/reply`:
+  1-128 characters of `A-Z a-z 0-9 . _ : -`, else 400 and no row. Unique per OWNER:
+  sha256(credential + resolved From). The credential is a runtime identity id, the
+  sha256 of the presented token, or a session principal; never taken from the request. The
+  From part separates the SMTP users behind the one door token. A caller with no nameable
+  credential (the RPC entrypoints, a session with no principal) is recorded under an owner
+  nobody shares and may not use a key (400). Another owner's key behaves exactly like an
+  unused one. The same owner and key with a different request is 409
+  `E_IDEMPOTENCY_MISMATCH`, no dispatch, and the first record is not returned.
+- **Retention: 14 days.** Rows older than that are pruned on the next claim; after that the
+  same key is a NEW send.
+- **Read: `GET /api/sends/{sendId}`**, scope `send`, owner-only (keyed on the credential,
+  not the From). Another credential's id, an unknown id and a malformed one are the same 404.
+  There is no list and no lookup by key. The row holds ids, state, a count of recipients,
+  a fixed `E_*` code and timestamps; never an address, subject, body, raw error text or the
+  key itself (only a hash).
+- Not covered: the SMTP submission door sends no key, so a keyless worker 5xx still reaches
+  the client as 451 and may be retried; the door deriving a key is a follow-up.
 
 The RPC entrypoint mirrors the read + write operations as typed methods (`list`, `get`,
 `thread`, `search`, `send`, `reply`) returning the same shapes, no HTTP envelope.

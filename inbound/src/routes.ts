@@ -110,7 +110,7 @@ const DRAFT_FIELDS = [
 ];
 const SEND_FIELDS = [
   "to", "cc", "bcc", "from", "replyTo", "subject", "text", "html", "headers",
-  "attachments", "forwardMessageId",
+  "attachments", "forwardMessageId", "idempotencyKey",
 ];
 
 export const ROUTE_TABLE: readonly RouteSpec[] = [
@@ -145,12 +145,15 @@ export const ROUTE_TABLE: readonly RouteSpec[] = [
   // --- write: send / reply ---
   { id: "send", method: "POST", path: "/api/send", match: "exact", scope: "send", auth: "bearer",
     body: SEND_FIELDS,
-    note: "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected" },
+    note: "attachments are base64 over JSON (#70); forwardMessageId quotes a stored message, recipients stay caller-selected; idempotencyKey (#986) makes a retry reconcile to ONE send record, 409 on a pending, unknown or changed request, never a second dispatch" },
   { id: "send-alias", method: "POST", path: "/send", match: "exact", scope: "send", auth: "bearer",
     body: SEND_FIELDS, note: "back-compat alias of /api/send: the same handler, so deliberately the same list" },
   { id: "reply", method: "POST", path: "/api/reply", match: "exact", scope: "send", auth: "bearer",
-    body: ["messageId", "cc", "bcc", "from", "text", "html", "mode", "quoteOriginal", "attachments"],
+    body: ["messageId", "cc", "bcc", "from", "text", "html", "mode", "quoteOriginal", "attachments", "idempotencyKey"],
     note: "mode reply|replyAll derives the original recipients server-side (#363)" },
+  { id: "send-record", method: "GET", path: "/api/sends", match: "prefix", scope: "send", auth: "bearer",
+    requireSeparator: true, template: "/api/sends/{sendId}",
+    note: "#986: one durable send record (pending|accepted|failed|unknown), by the sendId a send, reply or draft send answered with. Owner-only: another credential's id, an unknown id and a malformed one are the SAME 404. No list. Holds no address, subject or body" },
 
   // --- read-state + placement: `organize`-scoped (#685) ---
   // These three CHANGE stored state: read state, flags, and which folder a message sits

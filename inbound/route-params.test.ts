@@ -443,7 +443,7 @@ describe("#417 the two contract files join", () => {
       "admin-identity-revoke", "admin-delegation-revoke",
       "admin-principals-backfill", "admin-principals-parity", "admin-principal-show",
       "self-delegation-grantees", "self-delegations-list", "self-delegation-revoke",
-      "self-exclusions-list", "self-exclusion-delete",
+      "self-exclusions-list", "self-exclusion-delete", "send-record",
     ];
     const withRows = new Set(Object.keys(PARAMS.params));
     const all = ROUTES.routes.map((r) => r.id);

@@ -170,6 +170,11 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
   };
   let seq = 1;
   let attSeq = 1;
+  // #986 send_records, just enough SQL for src/sendrecord.ts. The real engine (realdb.ts)
+  // proves the statements themselves in send-record.test.ts; this only lets the suites that
+  // drive send() through the fake keep sending.
+  type SendRecordRow = Record<string, unknown> & { id: string; owner: string; key_hash: string | null; cred: string };
+  const sendRecords: SendRecordRow[] = [];
 
   function makeStmt(sql: string) {
     let bound: unknown[] = [];
@@ -179,6 +184,20 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
         return this;
       },
       async run() {
+        if (/DELETE FROM send_records/i.test(sql)) {
+          for (let i = sendRecords.length - 1; i >= 0; i--) if (String(sendRecords[i].created_at) < String(bound[0])) sendRecords.splice(i, 1);
+          return { meta: { changes: 0 } };
+        }
+        if (/UPDATE send_records/i.test(sql)) {
+          const id = String(bound[bound.length - 1]);
+          const row = sendRecords.find((r) => r.id === id);
+          if (!row) return { meta: { changes: 0 } };
+          if (/SET state = 'accepted'/i.test(sql)) Object.assign(row, { state: "accepted", provider_message_id: bound[0] ?? null, updated_at: bound[1] });
+          else if (/SET stored = 1/i.test(sql)) Object.assign(row, { stored: 1, thread_id: bound[0], updated_at: bound[1] });
+          else if (/SET state = \?/i.test(sql)) { if (row.state === "pending") Object.assign(row, { state: bound[0], error_code: bound[1], updated_at: bound[2] }); }
+          else if (/SET state = 'unknown'/i.test(sql)) { if (row.state === "pending") Object.assign(row, { state: "unknown", error_code: "E_SEND_STALE", updated_at: bound[0] }); }
+          return { meta: { changes: 1 } };
+        }
         if (/INSERT OR IGNORE INTO messages/i.test(sql)) {
           const [
             message_id, from_addr, to_addr, subject, date, in_reply_to, body_text, body_html,
@@ -409,6 +428,24 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
         return { meta: { changes: 0 } };
       },
       async first<T>() {
+        if (/INSERT INTO send_records/i.test(sql)) {
+          const [id, cred, owner, key_hash, fingerprint, message_id, recipient_count, created_at, updated_at] = bound;
+          if (key_hash !== null && sendRecords.some((r) => r.owner === owner && r.key_hash === key_hash)) return null as T | null;
+          sendRecords.push({ id: String(id), cred: String(cred), owner: String(owner), key_hash: key_hash as string | null, fingerprint, message_id, state: "pending", attempts: 1, provider_message_id: null, thread_id: null, stored: 0, error_code: null, recipient_count, created_at, updated_at });
+          return { id } as T;
+        }
+        if (/SELECT \* FROM send_records WHERE owner/i.test(sql)) {
+          return (sendRecords.find((r) => r.owner === bound[0] && r.key_hash === bound[1]) ?? null) as T | null;
+        }
+        if (/SELECT \* FROM send_records WHERE id/i.test(sql)) {
+          return (sendRecords.find((r) => r.id === bound[0] && r.cred === bound[1]) ?? null) as T | null;
+        }
+        if (/UPDATE send_records SET state = 'pending'/i.test(sql)) {
+          const row = sendRecords.find((r) => r.id === bound[1] && r.state === "failed");
+          if (!row) return null as T | null;
+          Object.assign(row, { state: "pending", attempts: Number(row.attempts) + 1, error_code: null, updated_at: bound[0] });
+          return { message_id: row.message_id, attempts: row.attempts } as T;
+        }
         if (/UPDATE mailbox_uid_counter SET next_uid/i.test(sql)) {
           const row = counters.get(String(bound[0]));
           if (!row) return null as T | null;

@@ -75,7 +75,8 @@ const QUOTES: Record<string, { op: string; run: (s: S, token: string, id: string
 
 describe("#740 S3 every send-scoped route is covered (derived from the route table)", () => {
   it("the send-scoped rows are exactly the quoting requests below (the loops are not vacuous)", () => {
-    const rows = ROUTE_TABLE.filter((r) => r.scope === "send").map((r) => r.id).sort();
+    // send-record (#986) is a read of the caller's OWN send record: it quotes no mail.
+    const rows = ROUTE_TABLE.filter((r) => r.scope === "send" && r.id !== "send-record").map((r) => r.id).sort();
     expect(rows).toEqual(Object.keys(QUOTES).sort());
   });
 });
