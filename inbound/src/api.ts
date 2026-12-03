@@ -1262,7 +1262,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         : readScope
           ? ((await store.get(env, id, readScope)) ??
             // An import is stored under a derived id; its importer asks by the header id.
-            (getGuard ? null : await getImportedBy(env, id, readScope)))
+            (await getImportedBy(env, id, readScope, getGuard)))
           : await store.getUnscoped(env, id);
       // On the 404 as much as on the hit (#717). This route is where "not your mail" and
       // "no such mail" collapse into one answer, and they must STAY one answer: the body
@@ -3073,7 +3073,17 @@ function timingSafeEqual(a: string, b: string): boolean {
 }
 
 /** The importer's own row for a header Message-ID, read through the same scoped reader. */
-async function getImportedBy(env: Env, headerId: string, readScope: string | readonly string[]) {
+async function getImportedBy(
+  env: Env,
+  headerId: string,
+  readScope: string | readonly string[],
+  guard?: store.AgentGuard,
+) {
   const stored = await store.importedIdFor(env, headerId, readScope);
-  return stored ? await store.get(env, stored, readScope) : null;
+  if (!stored) return null;
+  // A guarded caller (a personal token, an agent) still finds its own import by header id; the
+  // human-only predicate is applied to the STORED row, the same test a read by stored id gets
+  // (#1018: it used to skip the lookup whenever any mark existed anywhere).
+  if (guard && (await store.agentHidden(env, stored, guard))) return null;
+  return await store.get(env, stored, readScope);
 }

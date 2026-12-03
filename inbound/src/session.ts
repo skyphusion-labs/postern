@@ -666,9 +666,24 @@ async function handleChangePassword(request: Request, env: Env, url: URL, rawId:
       expiresAt: minted.expiresAt,
       csrfToken: minted.csrfToken,
       sessionsEnded: ended,
+      // T10 (#1018): a password change does not revoke personal API tokens, by design; say how
+      // many stay live so the user can revoke them if the password change was a response to a leak.
+      tokensLive: await liveTokenCount(env, cred.username),
     }),
     { status: 200, headers: h },
   );
+}
+
+/** Live personal API tokens of one account (human_token credentials, unrevoked, unexpired). */
+async function liveTokenCount(env: Env, username: string): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM credentials WHERE type = 'human_token' AND revoked_at IS NULL " +
+      "AND (expires_at IS NULL OR expires_at > ?) AND principal_id IN " +
+      "(SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ? AND revoked_at IS NULL)",
+  )
+    .bind(new Date().toISOString(), normalizeUsername(username))
+    .first<{ n: number }>();
+  return row?.n ?? 0;
 }
 
 // Is this mint request cross-site (#409 part 3)? The rule, in order:
