@@ -314,6 +314,25 @@ curl -sS -X DELETE "$POSTERN_API_URL/api/admin/identities/idn_..." -H "Authoriza
 curl -sS "$POSTERN_API_URL/api/admin/audit?limit=50" -H "Authorization: Bearer $POSTERN_API_TOKEN"
 ```
 
+- **`ownRead` (#987): keep an agent on its own address.** Under an unset or `estate`
+  `AGENT_READ_SCOPE`, an identity with `read` reads every address. Mint with
+  `"ownRead": true` (it needs the `read` scope) and this credential reads only its own
+  address (and its role queues); `GET /api/whoami` then reports `identityScope.kind =
+  "member"`. The flag removes the ESTATE read. It does not remove grants: an address this
+  identity holds an explicit `read` grant on stays readable under `AGENT_READ_SCOPE=granted`
+  (a grant is an operator act). It only narrows, the default is unchanged, and a registry entry
+  takes `"ownRead": true` the same way. Fail closed, three ways: in a registry entry any value
+  other than the literal `false` narrows; any key that reads as `ownRead` once case and
+  punctuation are ignored (`ownread`, `own_read`, `own-read`) is the flag; and mint answers 400
+  on a non-boolean value and on ANY field it does not list, so a misspelt name cannot mint a
+  credential that quietly reads the estate.
+  **Rollback caveat:** a worker that predates this change ignores the flag, and an identity
+  minted against such a worker silently loses it (the answer is still 201). So (1) after mint
+  check that the response carries `"ownRead": true`, and (2) a deployment that relies on the
+  flag must check `GET /api/whoami` (`identityScope.kind` is `member`, one address) on every
+  use. The inbound canary does both; a rollback is then a red canary, not a quietly wide token.
+  If you roll the worker back past this change, treat every `ownRead` credential as estate-wide
+  until the worker is current.
 - **The token is returned EXACTLY ONCE**, by the mint call, and no route returns it
   again. The table stores only its sha256 hash (the same rule as section 5). No
   response carries the hash either: not the list, not the audit log, not whoami. A
