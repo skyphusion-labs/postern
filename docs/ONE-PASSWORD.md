@@ -2,35 +2,49 @@
 
 A person has ONE password. It signs in to webmail and to the IMAP door. A signed-in person can
 also mint personal API tokens for scripts and agents. This page is the operator and user guide.
-The contract tables live in [AUTH-CONTRACT.md](AUTH-CONTRACT.md); this page says how to run it.
+The contract tables live in [AUTH-CONTRACT.md](AUTH-CONTRACT.md) (the door slot and the door
+credential) and [CONTRACT.md](CONTRACT.md) (the token routes); this page says how to run it.
 
 ## The three credentials a person holds
 
 | credential | prefix | made by | lives | can do |
 |---|---|---|---|---|
-| webmail session | cookie | sign in | sliding, 24 h absolute | everything webmail does; the only credential that can manage tokens or change the password |
-| door credential | `psd_` | the IMAP door, at login | 30 min idle, 24 h absolute | read, send, delete, organize on the person's OWN mailbox |
-| personal API token | `pst_` | the person, in webmail | 90 days by default, 365 at most | the caps chosen at mint, from read, send, delete, organize; default read and send |
+| webmail session | cookie | sign in | 30 min idle and 12 h absolute by default (both are settings) | everything webmail does; the only credential that can manage tokens or change the password |
+| door credential | `psd_` | the IMAP door, at login | 30 min idle, 24 h absolute | read, send, delete, organize on the person's OWN mailbox and the role queues the person belongs to |
+| personal API token | `pst_` | the person, through the API | 90 days by default, 365 at most | the caps chosen at mint, from read, send, delete, organize; default read and send |
 
-None of them can reach `imap` or `admin` routes, ever, and none can read another person's mail.
+There is no webmail page for tokens yet. Tokens are managed through the API (`/api/tokens`: list,
+mint, rotate, revoke, revoke all), which needs the webmail session cookie and its CSRF token.
+
+None of them can reach `imap` or `admin` routes, ever, and none can read another person's mail
+(a person's own mailbox and the role queues they belong to are the only mail they reach).
 A personal token honours the human-only thread marks (#853) the way an agent does; the cookie and
 the door credential do not (a person reads their own mail).
 
 ## Run the IMAP door in native mode with the door slot (recommended)
 
 Set `POSTERN_API_TOKEN_DOOR` on the Worker (`wrangler secret put POSTERN_API_TOKEN_DOOR`) and on
-the door, set `POSTERN_IMAP_AUTH_MODE=native` and the same value as `POSTERN_API_TOKEN_DOOR`.
+the door, set `POSTERN_IMAP_AUTH_MODE=native` and the same value as `POSTERN_API_TOKEN_DOOR`
+(or `POSTERN_API_TOKEN_DOOR_FILE`, which the image entrypoint loads).
 
 **Why this is the recommended native setup.**
 - The door holds ONE secret, and that secret can reach no mail: the slot is valid only for
   `POST /api/door/login`. The older native setup holds a read-scoped service token, an
-  imap-scoped token, a delete token and the transport token, and every one of them can read or
-  change mail for any account.
+  imap-scoped token, a delete token and the transport token. The first three can read or change
+  mail for any account; the transport token can test passwords and inject mail, but not read it.
 - The Worker, not the door, decides who the user is. The IMAP username is a label. Nothing the
   client types can make the door act for another address.
 - The login is the webmail login: the same throttle, the same lockout, the same password check.
-  A password change, a disable, a delete or a From change ends the IMAP connection too.
+  A password change, a disable, a delete or a From change ends the IMAP connection too (see the
+  limits below for how fast, and when it does not).
 - Drafts and APPEND need no asserted identity, so the `/api/imap/*` seam is not used.
+
+**What the slot does NOT do: the door host is still a high-value target.** The slot removes
+STANDING access to the whole estate. It does not make the door host a low-value target. The door
+ends TLS, so it sees every password at login, every live door credential, and all the mail its
+users read. A person who controls the door process can collect the passwords and read and change
+the mail of every user who signs in while they hold it. Decide how much you trust the door host on
+that basis, not on the fact that its one secret reaches no mail.
 
 **Legacy native keeps working.** Without the slot, native mode is unchanged: it needs
 `POSTERN_API_TOKEN` and `POSTERN_TRANSPORT_TOKEN` as before. It is not removed. It is the weaker
@@ -40,9 +54,11 @@ setup, and a door that holds those secrets is worth more to an attacker than one
 
 Do it in one change, because the door refuses to start with both:
 1. Set `POSTERN_API_TOKEN_DOOR` on the Worker. Redeploy is not needed (secrets are read live).
-2. On the door, set `POSTERN_API_TOKEN_DOOR`, and UNSET `POSTERN_API_TOKEN`,
-   `POSTERN_API_TOKEN_IMAP`, `POSTERN_API_TOKEN_DELETE` and `POSTERN_TRANSPORT_TOKEN`.
-3. Restart the door. Open IMAP clients reconnect and sign in again with their one password.
+2. On the door, set `POSTERN_API_TOKEN_DOOR` (or `POSTERN_API_TOKEN_DOOR_FILE`), and UNSET
+   `POSTERN_API_TOKEN`, `POSTERN_API_TOKEN_IMAP`, `POSTERN_API_TOKEN_DELETE` and
+   `POSTERN_TRANSPORT_TOKEN` (and their `_FILE` forms).
+3. Restart the door. The startup line says `native_login=door`; if it says `service-token`, the
+   slot did not load. Open IMAP clients reconnect and sign in again with their one password.
 4. Once nothing else uses them, revoke the old service tokens at the Worker.
 
 To roll back, restore the four secrets and unset the slot.
@@ -60,27 +76,44 @@ To roll back, restore the four secrets and unset the slot.
   token gets none.
 - `POSTERN_API_TOKEN_DOOR` is a new slot. Unset, door login answers 401 to everyone.
 - A password change leaves personal tokens live, by design. The change-password response carries
-  `tokensLive`; use "revoke all" in webmail, or `POST /api/admin/revoke-tokens/{username}` as the
-  operator, if the change was a response to a leak.
+  `tokensLive`; use "revoke all" (`DELETE /api/tokens`, with the session), or
+  `POST /api/admin/revoke-tokens/{username}` as the operator, if the change was a response to a leak.
 
 ## Limits
 
 - 10 live personal tokens per person. 20 live door credentials per person: the 21st login
   revokes the oldest, so a user with more than 20 open IMAP connections across devices sees the
-  oldest drop and reconnect.
-- A holder of the door slot can test passwords (5 per account per lock cycle), lock any account
-  out of webmail and IMAP, and choose the client address the per-address throttle sees. It cannot
-  read mail. Rotate it with `wrangler secret put POSTERN_API_TOKEN_DOOR`, then restart the door.
+  oldest drop and reconnect. A door credential also ends by itself after 30 minutes idle or 24
+  hours, so every IMAP connection signs in again at least once a day.
+- A holder of the door slot can test passwords (5 per account per lock cycle by default,
+  `WEBMAIL_AUTH_MAX_FAILURES`), lock any account out of webmail and IMAP, and choose the client
+  address the per-address throttle sees. It cannot read mail. Rotate it with
+  `wrangler secret put POSTERN_API_TOKEN_DOOR`, then restart the door.
 - Disabling an account is read live, not a revoke: when the account is enabled again, its unexpired personal tokens work again. Use `POST /api/admin/revoke-tokens/{username}` to end them.
 - `WEBMAIL_AUTH_BACKEND` other than `native` turns this off: no door login, no personal tokens.
-- `ldap` and `system` door modes are unchanged; only the native login is bound at the Worker.
+- **How fast an open IMAP connection ends, and when it does not.**
+  - The BYE comes at the next command or the next poll, not at once. A client idling in a read
+    folder (INBOX and the like) hears it within one poll interval (`POSTERN_IMAP_POLL_SECONDS`,
+    30 by default). A client idling in Drafts is not polled against the Worker, so it hears it at
+    its next command. With `POSTERN_IMAP_POLL_SECONDS=0` there is no poll at all: a silent
+    connection ends at its next command and is served nothing before that.
+  - While the door cannot reach the Worker it gets no 401. A revoked session stays open and can
+    still read what the door already holds in memory.
+  - The revoke when a connection closes is best effort. A missed one leaves the credential valid
+    until its 30 minute idle limit.
+  - Legacy native, `ldap` and `system` modes have none of this. "Unchanged" means an open IMAP
+    connection in those modes is NOT ended by a password change, a disable or a delete; it lives
+    until the client disconnects or the idle timeout. Only the native login with the door slot is
+    bound at the Worker.
 
 ## Revocation
 
 | event | webmail session | door credential, open IMAP connection | personal token |
 |---|---|---|---|
 | revoke one token | n/a | n/a | dead on its next request |
+| revoke all tokens | n/a | n/a | dead |
 | disable or delete the account | ended | ended; BYE on the next command or poll | dead |
 | password change or operator reset | the others ended | ended; BYE | still live |
 | From change | ended | ended; BYE | reads the NEW mailbox on its next request |
-| connection closes | n/a | credential revoked | n/a |
+| connection closes | n/a | credential revoked (best effort) | n/a |
+| 30 min idle or 24 h | per the session settings | credential expires; sign in again | n/a |
