@@ -910,7 +910,7 @@ class PosternMailbox:
     def _append_draft(self, parsed: PyMessage) -> None:
         if self._imap_client is None or not self._identity:
             raise AppendRejectedError(
-                "Drafts APPEND requires POSTERN_API_TOKEN_IMAP and a bound identity"
+                "Drafts APPEND requires an imap-scoped credential and a bound identity"
             )
         fields = {
             "to": _header_addrs(parsed, "To") or None,

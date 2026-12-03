@@ -105,6 +105,18 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
 - **`token` mode** stores no secret in the proxy and validates the token *live*
   against the API at login. BYO-token / no-lock-in default; the user pastes the
   64-char token as their "password", which some mail clients dislike.
+  **The door acts as the token the user presents, and no wider.** The identity it
+  acts for is the Worker's answer for that token (`GET /api/whoami`), never the IMAP
+  username, which is free text. It never pairs the user's token with a door-held
+  service token, so `POSTERN_API_TOKEN_IMAP` and `POSTERN_API_TOKEN_DELETE` are
+  **refused at startup** in `token` and `fixed` mode (they stay valid in `native`,
+  `ldap` and `system`). Drafts, APPEND, flags, move and EXPUNGE go out on the user's own
+  token and the Worker decides: a token that lacks the scope for one gets that
+  command refused. A token with no bound identity (a static estate token) asserts no
+  identity, so Drafts and APPEND refuse for it, unless the operator sets
+  `POSTERN_IMAP_TOKEN_IDENTITY` to the one address that door acts for. Role queues are
+  not served in these modes (the membership read needs the `imap`-scoped token). To
+  keep Drafts, APPEND, EXPUNGE and role queues for ordinary users, use `native` mode.
 - **`fixed` mode** is the convenience path for a one-person self-host: put the API
   token in the proxy env, pick a normal password. Comparisons are constant-time.
 - **`native` / `ldap` / `system`** authenticate the **user** (against the worker
@@ -138,8 +150,9 @@ All config is environment-driven (no flags), so it drops into a systemd
 | `POSTERN_API_URL` | yes | -- | Postern mailbox API origin, e.g. `https://postern.example` |
 | `POSTERN_IMAP_AUTH_MODE` | no | `token` | `token`, `fixed`, `native`, `ldap`, or `system` (`pam` aliases `system`) |
 | `POSTERN_API_TOKEN` | in `fixed`/`native`/`ldap`/`system` | -- | the token the proxy presents: the login token in `fixed`, the per-function **service** token in `native`/`ldap`/`system` |
-| `POSTERN_API_TOKEN_DELETE` | no | -- | optional `both`-scoped member for EXPUNGE only (#278); separate from the read token |
-| `POSTERN_API_TOKEN_IMAP` | in `per_account` with role queues; and for `\Seen` / flags / soft-move (#685, #686) | -- | `imap`-scoped service token (#352) for durable Drafts / APPEND import, the role-membership read (#438), AND the `organize` routes (#685: seen / flags / move). The door PRESENTS this token on those three routes rather than its primary read token (#686). Own worker slot. Unset: NO role queue is served, and the organize writes refuse in `native` / `ldap` / `system` (where the primary token is the door-held read-scoped service token) but fall back to the primary token in `token` / `fixed` (where it is the end user's own credential, which may carry `organize` itself) |
+| `POSTERN_API_TOKEN_DELETE` | no | -- | optional `both`-scoped member for EXPUNGE only (#278); separate from the read token. `native` / `ldap` / `system` only: refused at startup in `token` / `fixed` mode |
+| `POSTERN_API_TOKEN_IMAP` | in `native` / `ldap` / `system` `per_account` with role queues (refused at startup in `token` / `fixed` mode); and for `\Seen` / flags / soft-move (#685, #686) | -- | `imap`-scoped service token (#352) for durable Drafts / APPEND import, the role-membership read (#438), AND the `organize` routes (#685: seen / flags / move). The door PRESENTS this token on those three routes rather than its primary read token (#686). Own worker slot. Unset: NO role queue is served, and the organize writes refuse in `native` / `ldap` / `system` (where the primary token is the door-held read-scoped service token) but fall back to the primary token in `token` / `fixed` (where it is the end user's own credential, which may carry `organize` itself) |
+| `POSTERN_IMAP_TOKEN_IDENTITY` | no | -- | `token` / `fixed` only: the one mail address the door acts for when the presented token has no bound identity (a static estate token). Never derived from the IMAP username. Unset: such a token asserts no identity and Drafts / APPEND refuse |
 | `POSTERN_IMAP_USERNAME` | in `fixed` | -- | the login username in `fixed` mode |
 | `POSTERN_TRANSPORT_TOKEN` | in `native` | -- | transport-seam bearer for `POST /api/smtp-auth` (mirrors the relay) |
 | `POSTERN_SMTP_AUTH_URL` | no | `${POSTERN_API_URL}/api/smtp-auth` | the `native` auth endpoint |

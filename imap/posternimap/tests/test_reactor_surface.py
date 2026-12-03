@@ -110,7 +110,8 @@ def _fixture_messages():
 def _config(**over) -> Config:
     base: dict[str, Any] = dict(
         api_url="https://x",
-        auth_mode="token",
+        auth_mode="native",
+        service_token="tok",
         api_timeout=5.0,
         imap_poll_seconds=0,
         service_delete_token=DELETE_TOKEN,

@@ -929,6 +929,14 @@ class PosternClient:
         """
         return self._get("/api/imap/roles", {})
 
+    def whoami(self) -> dict[str, Any]:
+        """GET /api/whoami -- what the Worker says THIS token is bound to.
+
+        The door asks it about the token the user presented, so the identity it acts
+        for is the Worker's answer for that token and never the IMAP username.
+        """
+        return self._get("/api/whoami", {})
+
     def ping(self) -> bool:
         """Validate the token by hitting an authed endpoint; True if accepted."""
         try:
