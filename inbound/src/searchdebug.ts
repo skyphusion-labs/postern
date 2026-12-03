@@ -285,7 +285,9 @@ export async function handleSearchDebug(
     exhausted: !full,
     floorScore,
     floorExact,
-    scoring: "approximate",
+    // #963 (b): production queries set returnValues:true (high-precision scoring). approxError
+    // stays: it is the measured gap, and ~0 is the expected reading now.
+    scoring: "high-precision",
     approxError,
     raw,
     fused,
