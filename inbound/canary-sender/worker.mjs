@@ -54,7 +54,8 @@ export default {
     try {
       await env.EMAIL.send({
         to: env.CANARY_TO,
-        from: { address: env.CANARY_FROM, name: "Postern canary" },
+        // The binding takes { email, name } (workers-types EmailAddress), NOT the REST API's { address }.
+        from: { email: env.CANARY_FROM, name: "Postern canary" },
         subject: `${SUBJECT_PREFIX}${nonce}`,
         text: "Postern inbound canary probe. Safe to delete.",
       });

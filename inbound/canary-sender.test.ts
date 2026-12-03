@@ -14,11 +14,47 @@ const NONCE = "0123456789abcdef0123456789abcdef";
 const TO = "canary@skyphusion.org";
 const FROM = "canary-probe@posterntesting.com";
 
+/** The send_email binding's accepted shape, from the pinned @cloudflare/workers-types
+ *  (EmailMessageBuilder / EmailAddress = { name, email }). The stub REJECTS anything else, so a
+ *  call that uses the REST API's `{ address }` key goes red here instead of passing a stub that
+ *  encodes the wrong assumption. Returns the problems found; empty means the real type allows it. */
+function bindingShapeProblems(m: any): string[] { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const out: string[] = [];
+  const allowed = ["to", "cc", "bcc", "from", "subject", "replyTo", "headers", "text", "html", "attachments"];
+  for (const k of Object.keys(m ?? {})) if (!allowed.includes(k)) out.push(`unknown field ${k}`);
+  const addr = (v: any, where: string) => { // eslint-disable-line @typescript-eslint/no-explicit-any
+    if (typeof v === "string") return;
+    if (!v || typeof v !== "object" || typeof v.email !== "string" || typeof v.name !== "string" || Object.keys(v).sort().join() !== "email,name") out.push(`${where} must be a string or { email, name }`);
+  };
+  if (m?.from === undefined) out.push("from missing"); else addr(m.from, "from");
+  if (typeof m?.subject !== "string") out.push("subject missing");
+  if (m?.to === undefined && m?.cc === undefined && m?.bcc === undefined) out.push("no recipient");
+  for (const f of ["to", "cc", "bcc"]) if (m?.[f] !== undefined) for (const v of Array.isArray(m[f]) ? m[f] : [m[f]]) addr(v, f);
+  return out;
+}
+
+describe("the binding shape check (the stub's contract)", () => {
+  it("accepts the shapes workers-types allows", () => {
+    expect(bindingShapeProblems({ to: "a@b.example", from: { email: "c@d.example", name: "C" }, subject: "s", text: "t" })).toEqual([]);
+    expect(bindingShapeProblems({ to: ["a@b.example"], from: "c@d.example", subject: "s" })).toEqual([]);
+  });
+  it("CONTROL: rejects the REST API key `address`, a missing name, an unknown field and a missing recipient", () => {
+    expect(bindingShapeProblems({ to: "a@b.example", from: { address: "c@d.example", name: "C" }, subject: "s" }).length).toBeGreaterThan(0);
+    expect(bindingShapeProblems({ to: "a@b.example", from: { email: "c@d.example" }, subject: "s" }).length).toBeGreaterThan(0);
+    expect(bindingShapeProblems({ to: "a@b.example", from: "c@d.example", subject: "s", replyto: "x" }).length).toBeGreaterThan(0);
+    expect(bindingShapeProblems({ from: "c@d.example", subject: "s" }).length).toBeGreaterThan(0);
+  });
+});
+
 function harness(over: Record<string, unknown> = {}) {
   const sent: unknown[] = [];
   const env = {
     CANARY_SENDER_SECRET: SECRET, CANARY_TO: TO, CANARY_FROM: FROM,
-    EMAIL: { send: async (m: unknown) => { sent.push(m); return {}; } },
+    EMAIL: { send: async (m: unknown) => {
+      const bad = bindingShapeProblems(m);
+      if (bad.length > 0) throw new Error(`binding would reject: ${bad.join("; ")}`);
+      sent.push(m); return {};
+    } },
     ...over,
   };
   const call = async (init: { method?: string; path?: string; auth?: string | null; body?: unknown }) => {
@@ -41,9 +77,9 @@ describe("canary sender: the handler", () => {
     expect(r.status).toBe(200);
     expect(r.json).toEqual({ ok: true });
     expect(h.sent).toHaveLength(1);
-    const m = h.sent[0] as { to: string; from: { address: string }; subject: string };
+    const m = h.sent[0] as { to: string; from: { email: string }; subject: string };
     expect(m.to).toBe(TO);
-    expect(m.from.address).toBe(FROM);
+    expect(m.from.email).toBe(FROM);
     expect(m.subject).toBe(`postern-canary ${NONCE}`);
   });
 
@@ -131,6 +167,10 @@ function lockProblems(cfg: any): string[] { // eslint-disable-line @typescript-e
   if (cfg.vars?.CANARY_FROM !== b?.allowed_sender_addresses?.[0]) out.push("vars.CANARY_FROM");
   if (cfg.account_id !== undefined) out.push("account_id");
   if (cfg.routes !== undefined || cfg.route !== undefined || cfg.workers_dev !== true) out.push("exposure");
+  // Any other top-level key (an `env` section with its own, unlocked send_email, a services or
+  // other binding array, a second route form) is refused: only these keys may exist.
+  const keys = ["$schema", "name", "main", "compatibility_date", "workers_dev", "observability", "send_email", "vars"];
+  for (const k of Object.keys(cfg)) if (!keys.includes(k)) out.push(`unexpected key ${k}`);
   return out;
 }
 
@@ -157,6 +197,8 @@ describe("canary sender: wrangler.jsonc carries both locks", () => {
       ["vars drift", (c) => { c.vars.CANARY_TO = "someone@else.example"; }],
       ["account id hardcoded", (c) => { c.account_id = "abc"; }],
       ["a route", (c) => { c.routes = [{ pattern: "x.example/*" }]; }],
+      ["an env section with an unlocked send_email", (c) => { c.env = { staging: { send_email: [{ name: "EMAIL" }] } }; }],
+      ["a services binding", (c) => { c.services = [{ binding: "X", service: "other" }]; }],
     ];
     for (const [name, mutate] of cases) {
       const c = clone();
