@@ -645,6 +645,8 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       if (countOnly instanceof Response) return countOnly;
       if (role) applyRoleScope(query, role, sessionIdentity as string);
       else if (sessionIdentity) query.viewer = sessionIdentity;
+      if (sessionIdentity) query.bccViewer = sessionIdentity;
+      if (role) query.bccRole = role;
       // #853: set before the count AND the rows, so neither sees a human-only thread.
       query.agentGuard = await readGuardOf(env, resolution, url.searchParams.get("to"));
       if (countOnly) {
@@ -1075,6 +1077,8 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         // A role read drops the account viewer: the queue IS the scope, and the account
         // boundary would otherwise intersect it down to the member own mail (#425).
         viewer: role ? undefined : sessionIdentity,
+        bccViewer: sessionIdentity ?? undefined,
+        bccRole: role ?? undefined,
         agentGuard: await readGuardOf(env, resolution, url.searchParams.get("to")),
         limit: parseLimit(url),
         cursor: cursorParam,

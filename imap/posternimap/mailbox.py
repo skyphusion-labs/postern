@@ -27,6 +27,7 @@ Notes stays an empty placeholder.
 from __future__ import annotations
 
 import email
+import dataclasses
 import email.utils
 import re
 import uuid
@@ -40,7 +41,7 @@ from zope.interface import implementer
 from twisted.mail import imap4
 
 from .client import Draft, Message, MessageSummary, PosternClient, PosternError
-from .rfc822 import header_text
+from .rfc822 import _encode_address_header, header_text
 from .measure import Meter
 from .message import PosternIMAPMessage
 from .serialqueue import SerialQueue
@@ -228,6 +229,7 @@ class PosternMailbox:
         organize_refusal: Optional[str] = None,
         identity: Optional[str] = None,
         draft_revisions: Optional[set] = None,
+        bcc_viewer: Optional[str] = None,
     ) -> None:
         self._client = client
         self._delete_client = delete_client
@@ -257,6 +259,12 @@ class PosternMailbox:
         self._organize_client = organize_client
         self._organize_refusal = organize_refusal
         self._identity = identity
+        # Whose door this is, for the Bcc rule: a sent copy's Bcc list belongs to its sender.
+        # Set (to the derived viewer address) only for a per_account login; None means an
+        # estate operator, who sees rows as stored. The door reads with its own service
+        # token, so the worker cannot tell it who the login is: this is the one place the
+        # rule can be applied.
+        self._bcc_viewer = _bare_addr(bcc_viewer or "") or None
         # Shared across every Drafts mailbox instance the account constructs (see
         # PosternAccount._draft_revisions); a fresh local set when unset (e.g. a
         # test constructing PosternMailbox directly) so the code path is uniform.
@@ -564,9 +572,29 @@ class PosternMailbox:
         }
         return {name: data[name] for name in names if name in data}
 
+    def _bcc_hidden(self, item) -> bool:
+        """True when this login may not see the item's Bcc list: a viewer-scoped door and
+        the viewer is not the sender of the sent copy."""
+        if self._bcc_viewer is None or not item.bcc:
+            return False
+        return not (item.direction == "outbound" and _bare_addr(item.from_addr) == self._bcc_viewer)
+
+    def _for_viewer(self, item):
+        """The item as this login may see it: the Bcc field dropped unless the viewer sent it."""
+        if item is None or not self._bcc_hidden(item):
+            return item
+        changes: dict[str, Any] = {"bcc": None}
+        # RFC822.SIZE must equal the octets served: the view has no Bcc line, so the
+        # cached projection (which counted it) shrinks by that line.
+        cached = getattr(item, "projected_size", None)
+        if cached is not None:
+            line = ("Bcc: %s\r\n" % _encode_address_header(item.bcc)).encode("utf-8")
+            changes["projected_size"] = max(0, int(cached) - len(line))
+        return dataclasses.replace(item, **changes)
+
     def _wrap(self, seq: int):
         idx0 = seq - 1
-        summary = self._summaries[idx0]
+        summary = self._for_viewer(self._summaries[idx0])
         mid = summary.message_id
 
         def fetch_attachment(index: int, message_id: str = mid) -> bytes:
@@ -594,7 +622,7 @@ class PosternMailbox:
                     received_at=draft.updated_at or draft.created_at,
                     attachments=[],
                 )
-            return self._client.get_message(mid)
+            return self._for_viewer(self._client.get_message(mid))
 
         return seq, PosternIMAPMessage(
             summary,
@@ -639,6 +667,7 @@ class PosternMailbox:
             return []
         by_uid = {s.uid: i + 1 for i, s in enumerate(self._summaries)}
         out: List[int] = []
+        bcc_only: List[Tuple[int, int]] = []
         cursor: Optional[str] = None
         pages = 0
         max_pages = self._search_max_pages()
@@ -663,6 +692,11 @@ class PosternMailbox:
                     # scoping is server-side via from= (#366); this intersection is
                     # only the window/folder membership filter.
                     continue
+                if self._bcc_only_hit(self._summaries[seq - 1], field, term):
+                    # Only the Bcc list explains it as far as the headers go; a body match
+                    # may still be real. Decided once below, from a BODY search.
+                    bcc_only.append((h.uid, seq))
+                    continue
                 out.append(h.uid if uid else seq)
             cursor = page.cursor
             pages += 1
@@ -678,8 +712,36 @@ class PosternMailbox:
                     % (max_pages, field, self._direction)
                 )
                 break
+        if bcc_only:
+            # TEXT = header matches (minus Bcc) + a BODY search: a body match is never dropped.
+            body_uids = set(self.search_substr("body", term, uid=True))
+            for h_uid, seq in bcc_only:
+                if h_uid in body_uids:
+                    out.append(h_uid if uid else seq)
         out.sort()
         return out
+
+    def _bcc_only_hit(self, summary, field: str, term: str) -> bool:
+        """A hit this login must not get because only the Bcc list can explain it.
+
+        The worker searches as the estate for this door, so TEXT matches the Bcc column.
+        For a login that may not see that list, drop a hit whose term occurs in the Bcc
+        list and in no other header we hold. That also drops a body-only match whose term
+        happens to occur in the Bcc list; search_substr gives those back by asking for a BODY
+        search, so TEXT is the header matches (minus Bcc) plus the body matches."""
+        if field != "text" or not self._bcc_hidden(summary):
+            return False
+        needle = (term or "").lower()
+        if needle not in summary.bcc.lower():
+            return False
+        others = " ".join(
+            v or ""
+            for v in (
+                summary.subject, summary.from_addr, summary.to_addr, summary.cc,
+                summary.sender, summary.reply_to, summary.message_id, summary.in_reply_to,
+            )
+        ).lower()
+        return needle not in others
 
     def _search_max_pages(self) -> int:
         if self._window and self._window > 0:
