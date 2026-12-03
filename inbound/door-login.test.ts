@@ -530,3 +530,42 @@ describe("audit rows for door login and logout", () => {
     expect(JSON.stringify(rows)).not.toContain("203.0.113.5");
   });
 });
+
+describe("a password change landing between the verify and the credential insert", () => {
+  const hold = (s: Awaited<ReturnType<typeof setup>>, during: () => Promise<void>) => {
+    const real = s.env.DB.batch.bind(s.env.DB);
+    let fired = false;
+    (s.env.DB as { batch: unknown }).batch = async (stmts: unknown[]) => {
+      if (!fired) {
+        fired = true;
+        await during();
+      }
+      return real(stmts as never);
+    };
+    return () => fired;
+  };
+
+  it("mints no credential: the login answers as a wrong password and no door row exists", async () => {
+    const s = await setup();
+    const fired = hold(s, async () => {
+      const reset = await s.call("POST", `/api/admin/users/${A}/password`, { token: OPERATOR, body: { password: "an-operator-chosen-battery" } });
+      expect(reset.status, reset.text).toBe(200);
+    });
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(fired()).toBe(true);
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.credential).toBeUndefined();
+    expect(s.doorRows(A).filter((r) => r.revoked_at === null)).toHaveLength(0);
+  });
+
+  it("a disable in the gap mints none either", async () => {
+    const s = await setup();
+    hold(s, async () => {
+      expect((await s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { disabled: true } })).status).toBe(200);
+    });
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(res.body.ok).toBe(false);
+    expect(s.doorRows(A).filter((r) => r.revoked_at === null)).toHaveLength(0);
+  });
+});
