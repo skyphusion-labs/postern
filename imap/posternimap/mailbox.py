@@ -910,7 +910,7 @@ class PosternMailbox:
     def _append_draft(self, parsed: PyMessage) -> None:
         if self._imap_client is None or not self._identity:
             raise AppendRejectedError(
-                "Drafts APPEND requires POSTERN_API_TOKEN_IMAP and a bound identity"
+                "Drafts APPEND requires an imap-scoped credential and a bound identity"
             )
         fields = {
             "to": _header_addrs(parsed, "To") or None,
@@ -941,7 +941,7 @@ class PosternMailbox:
         except PosternError as exc:
             if exc.status in (401, 403):
                 raise AppendRejectedError(
-                    "Drafts APPEND requires a bound identity (POSTERN_API_TOKEN_IMAP scope)"
+                    "Drafts APPEND requires an imap-scoped credential and a bound identity"
                 ) from exc
             raise
 
@@ -1114,7 +1114,7 @@ class PosternMailbox:
         if self._imap_client is None or not self._identity:
             raise AppendRejectedError(
                 "APPEND of a new message into this folder requires "
-                "POSTERN_API_TOKEN_IMAP and a bound identity; refusing rather "
+                "an imap-scoped credential and a bound identity; refusing rather "
                 "than silently discarding"
             )
         try:
@@ -1122,7 +1122,7 @@ class PosternMailbox:
         except PosternError as exc:
             if exc.status in (401, 403):
                 raise AppendRejectedError(
-                    "APPEND import requires the POSTERN_API_TOKEN_IMAP scope"
+                    "APPEND import requires an imap-scoped credential"
                 ) from exc
             raise AppendRejectedError(f"APPEND import failed: {exc}") from exc
 
@@ -1150,7 +1150,7 @@ class PosternMailbox:
                         self._imap_client.delete_imap_draft(self._identity, summary.message_id)
                     else:
                         raise ReadOnlyError(
-                            "EXPUNGE of a draft requires POSTERN_API_TOKEN_IMAP "
+                            "EXPUNGE of a draft requires an imap-scoped credential "
                             "and a bound identity"
                         )
                 else:

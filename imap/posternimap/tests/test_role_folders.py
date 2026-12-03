@@ -62,6 +62,7 @@ def _per_account(**over) -> Config:
         # #438: role membership is read over the imap-scoped seam, so the per-function
         # token is part of a role-serving deployment now.
         "POSTERN_API_TOKEN_IMAP": IMAP_TOKEN,
+        "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_TRANSPORT_TOKEN": "tr",
     }
     env.update(over)
     return _cfg(**env)

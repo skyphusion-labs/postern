@@ -42,7 +42,7 @@ def _copy(**over):
 def _mailbox(login: str, mode: str = "per_account", folder: str = "INBOX", msgs=None):
     from posternimap.account import PosternAccount
 
-    env = {"POSTERN_API_URL": "https://x"}
+    env = {"POSTERN_API_URL": "https://x", "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_TRANSPORT_TOKEN": "tr"}
     if mode == "per_account":
         env.update(POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.org")
     acct = PosternAccount(Config.from_env(env), login, "tok")
