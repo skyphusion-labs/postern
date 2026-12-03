@@ -31,7 +31,7 @@
 import type { Scope } from "./sendidentity";
 
 /** The scope a route/method demands. `admin` is satisfied ONLY by a `both` token. */
-export type RouteScope = "read" | "send" | "delete" | "imap" | "organize" | "admin";
+export type RouteScope = "read" | "send" | "delete" | "imap" | "organize" | "admin" | "door";
 
 /**
  * Every value of `RouteScope`, as DATA.
@@ -45,7 +45,7 @@ export type RouteScope = "read" | "send" | "delete" | "imap" | "organize" | "adm
  * SUMMARY_FIELDS cannot drift from StoredMessageSummary: a scope added to `RouteScope`
  * and not here fails `npm run typecheck`, and so does a name here the union lacks.
  */
-export const ROUTE_SCOPES = ["read", "send", "delete", "imap", "organize", "admin"] as const;
+export const ROUTE_SCOPES = ["read", "send", "delete", "imap", "organize", "admin", "door"] as const;
 
 type ExactlyNever<T extends never> = T;
 type _NoRouteScopeMissing = ExactlyNever<Exclude<RouteScope, (typeof ROUTE_SCOPES)[number]>>;
@@ -187,6 +187,17 @@ export const ROUTE_TABLE: readonly RouteSpec[] = [
   { id: "imap-import", method: "POST", path: "/api/imap/import", match: "exact", scope: "imap",
     auth: "bearer", body: ["identity", "folder", "rawMime"],
     note: "folder sent|archive|trash|junk; rawMime is base64, refused 413 E_PAYLOAD_TOO_LARGE (before parse) past 22 MiB decoded (#493)" },
+  // #1008: the IMAP door's password login. The door host holds ONE secret, the `door` slot,
+  // and exchanges a user's password for a short-lived door credential (psd_) that then acts as
+  // that human on the ordinary routes. A door-slot token reaches these rows and nothing else.
+  { id: "door-login", method: "POST", path: "/api/door/login", match: "exact", scope: "door", auth: "bearer",
+    body: ["username", "password", "clientIp"],
+    note: "#1008: runs the webmail sign-in path (account throttle, per-IP layer on clientIp, dummy hash, legacy hash rehash) and mints a door credential. 200 {ok:true, credential, identity, expiresIn}; 200 {ok:false} for a bad login (the smtp-auth convention); 429 with Retry-After; 503. Refused 403 unless WEBMAIL_AUTH_BACKEND is native" },
+  { id: "door-logout", method: "POST", path: "/api/door/logout", match: "exact", scope: "read", auth: "bearer",
+    note: "#1008: a door credential revokes itself (the door calls it on connection close). Any other credential is 403 E_DOOR_CREDENTIAL_REQUIRED" },
+  { id: "human-import", method: "POST", path: "/api/import", match: "exact", scope: "organize", auth: "bearer",
+    body: ["folder", "rawMime"],
+    note: "#1008: file a raw message as the caller's own private copy (the IMAP APPEND, human edition). The identity is the credential's bound From, never a body field; a body identity that differs is 403. Same folders, size cap and rules as /api/imap/import" },
   { id: "imap-roles", method: "GET", path: "/api/imap/roles", match: "exact", scope: "imap",
     auth: "bearer",
     note: "role membership is single-sourced on the Worker (#438): the door reads this map per login instead of parsing its own mirror var. Same projection as the operator /api/roles, gated on the least-privilege door token" },
@@ -432,5 +443,8 @@ export function scopeSatisfies(have: Scope, need: RouteScope): boolean {
   // #904: the admin slot holds admin and NOTHING else, so automation that runs an admin
   // route (the post-deploy principal backfill) never holds a key that reads or sends mail.
   if (need === "admin") return have === "admin";
+  // #1008: the door slot holds `door` and NOTHING else: it can ask the Worker to mint a door
+  // credential for a verified password, and it can read, send and delete no mail at all.
+  if (need === "door") return have === "door";
   return false; // admin: only `both`
 }

@@ -444,7 +444,7 @@ describe("#417 the two contract files join", () => {
       "admin-principals-backfill", "admin-principals-parity", "admin-principal-show",
       "self-delegation-grantees", "self-delegations-list", "self-delegation-revoke",
       "self-exclusions-list", "self-exclusion-delete", "send-record",
-      "tokens-list", "tokens-revoke", "tokens-revoke-all", "admin-user-revoke-tokens",
+      "tokens-list", "tokens-revoke", "tokens-revoke-all", "admin-user-revoke-tokens", "door-logout",
     ];
     const withRows = new Set(Object.keys(PARAMS.params));
     const all = ROUTES.routes.map((r) => r.id);

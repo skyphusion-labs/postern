@@ -43,7 +43,7 @@ const MANIFEST = JSON.parse(readFileSync(new URL("../contracts/api-routes.json",
 const API_TS = readFileSync(new URL("./src/api.ts", import.meta.url), "utf8");
 
 const SCOPED = MANIFEST.routes.filter((r) => r.scope !== null);
-const ALL_SCOPES = ["read", "send", "delete", "imap", "organize"] as const;
+const ALL_SCOPES = ["read", "send", "delete", "imap", "organize", "door"] as const;
 
 // One token per scope, plus the unscoped `both`. These are the env names the
 // worker itself resolves (POSTERN_API_TOKEN* in resolveToken), so the scope
@@ -55,6 +55,7 @@ const TOKENS: Record<string, string> = {
   delete: "tok-delete",
   imap: "tok-imap",
   organize: "tok-organize",
+  door: "tok-door",
 };
 
 function env() {
@@ -65,6 +66,7 @@ function env() {
     POSTERN_API_TOKEN_DELETE: TOKENS.delete,
     POSTERN_API_TOKEN_IMAP: TOKENS.imap,
     POSTERN_API_TOKEN_ORGANIZE: TOKENS.organize,
+    POSTERN_API_TOKEN_DOOR: TOKENS.door,
   });
 }
 
