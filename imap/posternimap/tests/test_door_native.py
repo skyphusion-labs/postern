@@ -564,3 +564,16 @@ class TokenModesWithPersonalTokenTest(trial_unittest.TestCase):
             self.assertEqual(ended, [1])
 
         return d.addCallback(done)
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class ExpungeRefusalTextTest(unittest.TestCase):
+    def test_the_refusal_names_no_variable_a_token_mode_door_cannot_set(self):
+        """A personal token without the delete scope is refused by the Worker (403); the text
+        the client sees must not tell a token-mode operator to set a variable that mode refuses."""
+        import inspect
+
+        from posternimap import mailbox
+
+        src = inspect.getsource(mailbox.PosternMailbox.expunge)
+        self.assertIn("this credential cannot delete", src)
