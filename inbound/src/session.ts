@@ -36,7 +36,7 @@ import { sha256Hex } from "./sendidentity";
 import type { BoundIdentity } from "./sendidentity";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
 import { attemptKeys, gateAttempt, recordFailure, clearFailures, releaseAttempt } from "./auththrottle";
-import { anyUser } from "./smtpcreds";
+import { anyUser, teardown } from "./smtpcreds";
 
 export const SESSION_COOKIE = "__Host-postern_session";
 export const CSRF_COOKIE = "__Host-postern_csrf";
@@ -235,7 +235,7 @@ export async function insertSession(env: Env, account: AuthenticatedAccount): Pr
 }
 
 // The verified-sign-in form: null when the verified hash is no longer the stored one.
-async function insertSessionIfCurrent(env: Env, account: AuthenticatedAccount): Promise<Minted | null> {
+export async function insertSessionIfCurrent(env: Env, account: AuthenticatedAccount): Promise<Minted | null> {
   const rawId = randomToken();
   const csrfToken = randomToken();
   const idHash = await sha256Hex(rawId);
@@ -277,45 +277,6 @@ async function insertSessionIfCurrent(env: Env, account: AuthenticatedAccount): 
   const identity: BoundIdentity = { from: account.fromAddr };
   if (account.displayName) identity.displayName = account.displayName;
   return { rawId, csrfToken, identity, caps, expiresAt };
-}
-
-// End every session of one account (#790, contract 1.10.3): disable, reset, a from
-// change, delete and change password all call this. A row minted before migration
-// 0015 has no username, so it is matched by its bound identity instead. Returns how
-// many sessions ended.
-//
-// exceptIdHash keeps one session out of the sweep (change password: the caller's own
-// session is ROTATED, not ended, so it is neither deleted here nor counted, contract
-// 1.10.5).
-//
-// #1008 (T8): the account's IMAP door credentials end here too, at every one of the call
-// sites, so a password change, an operator reset, a From change, a delete and the legacy
-// rotate and delete all drop a door connection's credential, not just the browser sessions.
-// Personal API tokens are NOT ended here: a password change leaves them live by design (T10),
-// and revoke-all is the lever. The count returned is browser sessions only.
-export async function endUserSessions(
-  env: Env,
-  username: string,
-  identity: string,
-  exceptIdHash?: string,
-): Promise<number> {
-  const where = "(username = ? OR (username IS NULL AND identity = ?))";
-  const res = exceptIdHash === undefined
-    ? await env.DB.prepare("DELETE FROM webmail_sessions WHERE " + where)
-        .bind(normalizeUsername(username), identity)
-        .run()
-    : await env.DB.prepare("DELETE FROM webmail_sessions WHERE " + where + " AND id_hash != ?")
-        .bind(normalizeUsername(username), identity, exceptIdHash)
-        .run();
-  // Matched through the password credential row whatever its state, so a delete (which has
-  // already revoked it) still reaches the principal's door rows.
-  await env.DB.prepare(
-    "UPDATE credentials SET revoked_at = ? WHERE type = 'door' AND revoked_at IS NULL AND principal_id IN " +
-      "(SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ?)",
-  )
-    .bind(new Date().toISOString(), normalizeUsername(username))
-    .run();
-  return res.meta?.changes ?? 0;
 }
 
 // Resolve a presented session cookie to its { identity, caps, csrfHash, expiresAt }, or
@@ -674,18 +635,25 @@ async function handleChangePassword(request: Request, env: Env, url: URL, rawId:
   } catch {
     return unavailable();
   }
-  const changed = await setPassword(env, cred.username, await hashSecret(next, env), new Date().toISOString(), cred.secretHash);
+  // sessionsEnded counts the OTHER sessions only (contract 1.10.5); the caller's own is
+  // rotated: revoked here, then replaced by the fresh one minted below. The password write
+  // and the end of the other sessions and the door credentials are ONE batch (#1028), and
+  // the teardown is tied to the new hash, so a lost compare-and-set ends nothing.
+  const end = teardown({ exceptIdHash: await sha256Hex(rawId) });
+  const nextHash = await hashSecret(next, env);
+  const changed = await setPassword(env, cred.username, nextHash, new Date().toISOString(), cred.secretHash, end);
   if (!changed) {
     // An operator reset landed between our verify and our write: theirs wins.
     return sjson({ ok: false, error: "E_AUTH_FAILED" }, 401);
   }
-  // sessionsEnded counts the OTHER sessions only (contract 1.10.5); the caller's own is
-  // rotated: revoked here, then replaced by the fresh one minted below.
-  const ended = await endUserSessions(env, cred.username, cred.fromAddr, await sha256Hex(rawId));
+  const ended = end.ended;
   await revokeSession(env, rawId);
-  const minted = await insertSession(env, {
-    username: cred.username, fromAddr: cred.fromAddr, displayName: cred.displayName,
+  // The replacement session is written only while the hash just set is still the stored one,
+  // so an operator reset landing between the compare-and-set and this insert leaves no session.
+  const minted = await insertSessionIfCurrent(env, {
+    username: cred.username, fromAddr: cred.fromAddr, displayName: cred.displayName, secretHash: nextHash,
   });
+  if (!minted) return sjson({ ok: false, error: "E_AUTH_FAILED" }, 401);
   const idle = idleSeconds(env);
   const h = new Headers({ "content-type": "application/json" });
   h.append("set-cookie", sessionCookie(minted.rawId, idle));

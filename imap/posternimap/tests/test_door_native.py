@@ -237,6 +237,7 @@ class _StubWorker:
     def __init__(self, role_queues=("support@example.com",)):
         self.passwords = {LABEL: PASSWORD}
         self.live = {CRED, HUMAN, ESTATE}
+        self.whoami_status = None  # when set, /api/whoami answers this status (a Worker blip)
         self.role_queues = list(role_queues)
         self.seen: list[tuple[str, str, str, dict]] = []  # method, path, bearer, body
         outer = self
@@ -274,6 +275,8 @@ class _StubWorker:
                     outer.live.discard(bearer)
                     return self._answer(200, {"ok": True})
                 if path == "/api/whoami":
+                    if outer.whoami_status is not None:
+                        return self._answer(outer.whoami_status, {"ok": False})
                     return self._answer(200, {"ok": True, "identity": None if bearer == ESTATE else OWN, "roleQueues": outer.role_queues})
                 if path.startswith("/api/drafts"):
                     return self._answer(201 if method == "POST" else 200, {"ok": True, "drafts": [], "id": "d1", "draft": {"id": "d1", "uid": 1, "identity": OWN, "to": "", "subject": "s", "updatedAt": "t"}})
@@ -662,6 +665,171 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         self.assertGreater(len(self.worker.seen), before, "the tick made no Worker call")
         self.assertIn(b"* BYE", transport.value())
         self.assertTrue(transport.disconnecting)
+
+
+    # #1028: a revoked credential must be heard whatever folder the client sits in, and with
+    # no folder selected at all. The Drafts refresh makes no Worker call of its own, and a
+    # connection that never SELECTs has no poll, so neither heard of a revoke until its next
+    # real command.
+
+    @defer.inlineCallbacks
+    def _revoked_after_login(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.addCleanup(lambda: server._stop_door_poll())
+        self.worker.live.discard(CRED)
+        self.flushLoggedErrors()
+        defer.returnValue((server, transport, result))
+
+    @defer.inlineCallbacks
+    def _assert_heard(self, transport, before):
+        yield self._pause()
+        self.flushLoggedErrors()
+        self.assertGreater(len(self.worker.seen), before, "no Worker call was made")
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
+
+    @defer.inlineCallbacks
+    def test_a_tick_starts_at_login_and_ends_a_revoked_connection_with_no_folder_selected(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.addCleanup(lambda: server._stop_door_poll())
+        self.assertTrue(server._door_poll is not None and server._door_poll.running, "no tick started at login")
+        self.worker.live.discard(CRED)
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server._door_tick)
+        yield self._assert_heard(transport, before)
+
+    @defer.inlineCallbacks
+    def test_a_noop_with_no_folder_selected_ends_a_revoked_connection(self):
+        server, transport, _result = yield self._revoked_after_login()
+        server.state = "auth"
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._assert_heard(transport, before)
+
+    @defer.inlineCallbacks
+    def test_a_noop_in_the_drafts_folder_ends_a_revoked_connection(self):
+        server, transport = self._server()
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.addCleanup(lambda: server._stop_door_poll())
+        mbox = yield defer.maybeDeferred(result[1].select, "Drafts")
+        self.assertIsNotNone(mbox)
+        server.mbox = mbox
+        server.state = "select"
+        self.worker.live.discard(CRED)
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._assert_heard(transport, before)
+
+    @defer.inlineCallbacks
+    def test_control_a_live_credential_is_not_ended_by_the_tick_or_a_noop(self):
+        server, transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)
+        server.state = "auth"
+        yield defer.maybeDeferred(server._door_tick)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._pause()
+        self.flushLoggedErrors()
+        self.assertNotIn(b"* BYE", transport.value())
+        self.assertFalse(transport.disconnecting)
+
+    @defer.inlineCallbacks
+    def test_a_service_token_login_starts_no_tick(self):
+        """Only a connection that holds a revocable credential is watched."""
+        from posternimap.auth import build_portal
+
+        cfg = Config.from_env({"POSTERN_API_URL": self.worker.url, "POSTERN_IMAP_AUTH_MODE": "token"})
+        server = PosternIMAP4Server()
+        server.portal = build_portal(cfg)
+        server.makeConnection(StringTransport())
+        self.addCleanup(server.setTimeout, None)
+        self.worker.live.add(ESTATE)
+        yield server.authenticateLogin(LABEL.encode(), ESTATE.encode())
+        self.assertIsNone(getattr(server, "_door_poll", None))
+
+
+    def _whoami_calls(self):
+        return len([x for x in self.worker.seen if x[1] == "/api/whoami" and x[2] == CRED])
+
+    @defer.inlineCallbacks
+    def test_unanswered_checks_close_the_connection_after_a_bound_not_before(self):
+        server, transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)  # not revoked: the Worker is merely failing
+        self.worker.whoami_status = 503
+        for i in range(server._DOOR_MAX_MISSES - 1):
+            yield defer.maybeDeferred(server._door_tick)
+            yield self._pause(0.05)
+            self.assertNotIn(b"* BYE", transport.value(), "closed too early (miss %d)" % (i + 1))
+        yield defer.maybeDeferred(server._door_tick)
+        yield self._pause()
+        self.flushLoggedErrors()
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
+
+    @defer.inlineCallbacks
+    def test_a_positive_answer_resets_the_count(self):
+        server, transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)
+        server._DOOR_FRESH_SECONDS = 0  # this test is about the count, not the reuse floor
+        self.worker.whoami_status = 503
+        for _ in range(server._DOOR_MAX_MISSES - 1):
+            yield defer.maybeDeferred(server._door_tick)
+        self.worker.whoami_status = None
+        yield defer.maybeDeferred(server._door_tick)
+        self.worker.whoami_status = 503
+        for _ in range(server._DOOR_MAX_MISSES - 1):
+            yield defer.maybeDeferred(server._door_tick)
+        yield self._pause()
+        self.assertNotIn(b"* BYE", transport.value())
+
+    @defer.inlineCallbacks
+    def test_a_young_positive_answer_is_reused(self):
+        server, _transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)
+        before = self._whoami_calls()
+        yield defer.maybeDeferred(server._door_tick)
+        yield defer.maybeDeferred(server._door_tick)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        self.assertEqual(self._whoami_calls() - before, 1, "one Worker read for three checks")
+
+    @defer.inlineCallbacks
+    def test_the_tick_dies_with_an_abrupt_disconnect(self):
+        server, _transport = self._server()
+        yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.assertTrue(server._door_poll is not None and server._door_poll.running)
+        poll = server._door_poll
+        server.connectionLost()
+        self.assertIsNone(server._door_poll)
+        self.assertFalse(poll.running)
+
+    @defer.inlineCallbacks
+    def test_no_worker_call_before_login(self):
+        """A NOOP from a connection that has not logged in must stay the stock answer."""
+        server, transport = self._server()
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._pause(0.05)
+        self.assertEqual(len(self.worker.seen), before, "a pre-login NOOP reached the Worker")
+        self.assertIn(b"a1 OK", transport.value())
+
+    @defer.inlineCallbacks
+    def test_with_the_poll_off_a_noop_still_checks_and_no_tick_runs(self):
+        from posternimap.auth import build_portal
+
+        cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_POLL_SECONDS="0", POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        server = PosternIMAP4Server()
+        server.portal = build_portal(cfg)
+        transport = StringTransport()
+        server.makeConnection(transport)
+        self.addCleanup(server.setTimeout, None)
+        yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.assertIsNone(server._door_poll, "a tick ran with the poll off")
+        self.worker.live.discard(CRED)
+        server.state = "auth"
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server.do_NOOP, b"a1")
+        yield self._assert_heard(transport, before)
 
 
 class EntrypointDoorSlotTest(unittest.TestCase):

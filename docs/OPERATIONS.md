@@ -395,6 +395,23 @@ npx wrangler tail postern            # use your real deployed script name
 npx wrangler d1 info postern         # database size + state, to watch quota headroom
 ```
 
+### 4.5 After a deploy: does D1 report `changes()` as the code assumes? (#1028)
+
+The conditional session and credential inserts, the compare-and-set password write and the
+teardown deletes all decide from the number of rows a statement changed. The test suite runs on
+in-process SQLite, not D1, so run this once after a deploy that touches them (it uses one probe
+table that it creates and drops, and prints counts only):
+
+```
+cd inbound
+node scripts/check-d1-changes.mjs --db <database name> --config <your wrangler config> --remote
+```
+
+`PASS` means every conditional insert, compare-and-set and guarded delete reported the count the
+code assumes, both as the write's `meta.changes` and as `SELECT changes()`. Any `FAIL`, or a
+statement that reports no count at all, is a defect to fix before relying on those guards.
+`--local` rehearses it against wrangler's local store, which reports `changes()` only.
+
 ## 5. Projection version after a renderer bump
 
 When `PROJECTION_VERSION` in the worker changes, every cached `projected_size` is

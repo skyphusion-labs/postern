@@ -156,7 +156,12 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   username is a label only. Drafts and APPEND use the bound routes (`/api/drafts`,
   `/api/import`) and assert no identity; role queues come from the credential's own
   `/api/whoami`. When the Worker answers 401 for the credential (password change, disable,
-  delete, From change, revoke, expiry) the connection gets `* BYE` and closes. On close the
+  delete, From change, revoke, expiry) the connection gets `* BYE` and closes. The door asks
+  (`GET /api/whoami`) on a timer that starts at login (every `POSTERN_IMAP_POLL_SECONDS`) and on
+  every NOOP, whatever folder is selected or none, and also closes after three checks in a row
+  that the Worker could not answer. The timer keeps a credential's idle clock fresh while the
+  connection is open, so the 30 minute idle limit bounds a credential nobody holds, not an idle
+  client. On close the
   door revokes the credential. A user with more than 20 open connections sees the oldest
   drop and reconnect. Without the slot, `native` is unchanged. **Upgrade:** to adopt it,
   set `POSTERN_API_TOKEN_DOOR` and unset the four secrets above in one change.
