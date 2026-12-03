@@ -24,6 +24,8 @@ import {
   usernameProblem,
 } from "./smtpcreds";
 import { endUserSessions } from "./session";
+import { revokeTokensOf } from "./humantokens";
+import { auditStatement } from "./adminkit";
 import { allowedFromDomain } from "./fromdomain";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
 
@@ -136,6 +138,12 @@ export async function handleUserAdmin(request: Request, env: Env, url: URL): Pro
       if (m === "GET") return await list(url, env);
       if (m === "POST") return await create(request, env);
       return json({ ok: false, error: "method_not_allowed", message: "GET or POST" }, 405);
+    }
+    // #1008: its own prefix, so the table keeps one row per path shape.
+    const revokeTokens = /^\/api\/admin\/revoke-tokens\/([^/]+)$/.exec(path);
+    if (revokeTokens) {
+      if (m !== "POST") return json({ ok: false, error: "method_not_allowed", message: "POST only" }, 405);
+      return await revokeUserTokens(env, pathUser(revokeTokens[1]));
     }
     const match = USER_PATH.exec(path);
     if (!match) return null;
@@ -267,6 +275,21 @@ async function resetPassword(request: Request, env: Env, username: string): Prom
   const out: Record<string, unknown> = { ok: true, user: await getUser(env, username), sessionsEnded };
   if (chosen === undefined) out.password = password;
   return json(out);
+}
+
+/** Revoke every personal API token of one user (#1008). The account, its sessions and its
+ *  password are untouched: this is the lever for "that token leaked". */
+async function revokeUserTokens(env: Env, username: string): Promise<Response> {
+  const principal = await env.DB.prepare(
+    "SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ? AND revoked_at IS NULL LIMIT 1",
+  )
+    .bind(username)
+    .first<{ principal_id: string }>();
+  if (!principal) throw notFound();
+  const at = now();
+  const revoked = await revokeTokensOf(env, principal.principal_id, at);
+  await auditStatement(env, at, { action: "user.revoke_tokens", targetKind: "user", targetId: username, outcome: "ok", detail: { revoked } }).run();
+  return json({ ok: true, username, revoked });
 }
 
 async function deleteUser(env: Env, username: string): Promise<Response> {

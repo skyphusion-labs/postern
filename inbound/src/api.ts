@@ -65,6 +65,7 @@ import { handleSelfService } from "./selfservice";
 // had to re-derive by reading this source once and then never re-check.
 import { ROUTE_SCOPES, requiredScope, scopeSatisfies, type RouteScope } from "./routes";
 import { resolveHumanBearer } from "./humancred";
+import { handleTokens } from "./humantokens";
 import {
   handleSession,
   resolveSession,
@@ -515,6 +516,11 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const sres = await handleSelfService(request, env, url, resolution);
       if (sres) return sres;
     }
+    // #1008: personal API tokens. Cookie + CSRF only; the handler refuses any Bearer.
+    if (path === "/api/tokens" || path.startsWith("/api/tokens/")) {
+      const tres = await handleTokens(request, env, url, resolution);
+      if (tres) return tres;
+    }
     // #854 M1: the principal backfill. Operator only, POST only (its one route row).
     if (request.method === "POST" && path === "/api/admin/principals/backfill") {
       const report = await backfillPrincipals(env);
@@ -545,7 +551,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     // Operator routes past the scope gate above, so only `both` reaches them. List,
     // create (never overwrites), show, PATCH (disable / displayName / from), reset
     // password, delete. Writes that change sign-in end the user's sessions.
-    if (path === "/api/admin/users" || path.startsWith("/api/admin/users/")) {
+    if (path === "/api/admin/users" || path.startsWith("/api/admin/users/") || path.startsWith("/api/admin/revoke-tokens/")) {
       const ures = await handleUserAdmin(request, env, url);
       if (ures) return ures;
     }
