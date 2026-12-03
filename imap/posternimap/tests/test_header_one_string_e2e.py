@@ -153,7 +153,7 @@ class OneStringPerHeaderE2ETest(twisted_unittest.TestCase):
         ]
         self.transport = FakeTransport(self.msgs, expected_token="tok", page_size=10)
         self.cfg = Config(
-            api_url="https://x", auth_mode="token", api_timeout=5.0,
+            api_url="https://x", auth_mode="native", service_token="tok", api_timeout=5.0,
             imap_poll_seconds=0, service_imap_token=IMAP_TOKEN,
         )
         self.factory, self._restore = _patched_factory(self.cfg, self.transport)
@@ -256,7 +256,7 @@ class Append8BitRefusalE2ETest(twisted_unittest.TestCase):
             token_scopes={"tok": "both", IMAP_TOKEN: "imap"},
         )
         self.cfg = Config(
-            api_url="https://x", auth_mode="token", api_timeout=5.0,
+            api_url="https://x", auth_mode="native", service_token="tok", api_timeout=5.0,
             imap_poll_seconds=0, service_imap_token=IMAP_TOKEN,
         )
         self.factory, self._restore = _patched_factory(self.cfg, self.transport)

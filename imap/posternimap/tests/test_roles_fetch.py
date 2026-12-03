@@ -58,6 +58,7 @@ def _cfg(**over) -> Config:
         "POSTERN_IMAP_VIEWER_MODE": "per_account",
         "POSTERN_IMAP_VIEWER_DOMAIN": "example.org",
         "POSTERN_API_TOKEN_IMAP": IMAP_TOKEN,
+        "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_TRANSPORT_TOKEN": "tr",
     }
     env.update(over)
     return Config.from_env(env)
@@ -239,7 +240,7 @@ class FetchTest(unittest.TestCase):
         # Membership is unanswerable without a viewer address, so there is nothing for a
         # map to apply TO here. It still applies on the worker, where webmail reads it.
         t = RecordingTransport()
-        cfg = Config.from_env({"POSTERN_API_URL": "https://x", "POSTERN_API_TOKEN_IMAP": IMAP_TOKEN})
+        cfg = Config.from_env({"POSTERN_API_URL": "https://x", "POSTERN_API_TOKEN_IMAP": IMAP_TOKEN, "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_TRANSPORT_TOKEN": "tr",})
         self.assertEqual(viewer_roles(cfg, _client(t)), {})
         self.assertEqual(t.calls, [])
 

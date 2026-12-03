@@ -190,6 +190,8 @@ const PROBES: Record<string, Probe> = {
 };
 // Route rows an agent can reach that touch no stored mail of another address, and why.
 const NOT_OWNER_MAIL: Record<string, string> = {
+  "door-logout": "#1008: a door credential revokes itself; no mail is read or written",
+  "human-import": "#1008: files a NEW private copy for the caller (imported_by); reads nobody's mail and a human-only mark cannot apply to a row that did not exist",
   whoami: "reports the caller's own scope and grants; no mail",
   "recipients-recent": "the bound identity's OWN outbound recipients; never another address's mail",
   mobileconfig: "a setup profile for the bound identity; carries no mail",

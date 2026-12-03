@@ -28,6 +28,8 @@ native/ldap/system it holds a per-function service token (see imap/README.md).
 
 from __future__ import annotations
 
+import re
+
 import os
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
@@ -38,6 +40,9 @@ from . import proxyproto
 # proxy-held service token (POSTERN_API_TOKEN). Kept as a set so resolve_token and
 # from_env agree on exactly one definition of "service-token mode".
 SERVICE_TOKEN_MODES = ("native", "ldap", "system")
+# The modes where the IMAP password IS the user's own Postern token: the door acts as that
+# token and no wider (never alongside a door-held service token).
+USER_TOKEN_MODES = ("token", "fixed")
 ALL_AUTH_MODES = ("token", "fixed") + SERVICE_TOKEN_MODES
 
 # Same byte ceiling as inbound/src/api.ts MAX_IMPORT_MIME_BYTES. An APPEND larger
@@ -101,6 +106,10 @@ class Config:
     # clear error at the point of use rather than silently reusing service_token
     # (which lacks the `imap` scope and would just 403 at the worker).
     service_imap_token: Optional[str] = None
+    # POSTERN_IMAP_TOKEN_IDENTITY: the one address the door asserts for a token that has no
+    # bound identity (a static estate token) in token / fixed mode. Operator-set, never
+    # derived from the IMAP username. None: such a token asserts no identity.
+    token_identity: Optional[str] = None
 
     # --- native mode: worker POST /api/smtp-auth (mirrors relay native) ---
     # The endpoint that validates {username, secret}; defaults to the api_url
@@ -318,6 +327,16 @@ class Config:
         api_token = e.get("POSTERN_API_TOKEN") or None
         delete_token = (e.get("POSTERN_API_TOKEN_DELETE") or "").strip() or None
         imap_token = (e.get("POSTERN_API_TOKEN_IMAP") or "").strip() or None
+
+        if auth_mode in USER_TOKEN_MODES and (imap_token or delete_token):
+            raise ConfigError(
+                f"POSTERN_API_TOKEN_IMAP and POSTERN_API_TOKEN_DELETE are not used in {auth_mode} "
+                "auth mode: the door acts with the presenting user's own token and never pairs it "
+                "with a door-held service token. Unset them (they stay valid in native, ldap and system modes)."
+            )
+        token_identity = (e.get("POSTERN_IMAP_TOKEN_IDENTITY") or "").strip().lower() or None
+        if token_identity is not None and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", token_identity):
+            raise ConfigError("POSTERN_IMAP_TOKEN_IDENTITY must be a mail address")
 
         if auth_mode == "fixed":
             if not fixed_username or not api_token:
@@ -542,6 +561,7 @@ class Config:
             service_token=api_token,
             service_delete_token=delete_token,
             service_imap_token=imap_token,
+            token_identity=token_identity,
             smtp_auth_url=smtp_auth_url,
             transport_token=transport_token,
             ldap_url=ldap_url,
