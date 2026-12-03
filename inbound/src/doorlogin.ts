@@ -13,7 +13,7 @@
 // /api/smtp-auth is untouched: it keeps its exact contract and mints nothing (T13).
 
 import { json, generateId, b64url, auditStatement, type AuditActor } from "./adminkit";
-import { authenticateAccount } from "./smtpcreds";
+import { authenticateAccount, normalizeUsername } from "./smtpcreds";
 import { attemptKeysFor, clearFailures, gateAttempt, recordFailure, releaseAttempt } from "./auththrottle";
 import { ensureHumanPrincipal } from "./principals";
 import { NATIVE_SESSION_CAPS } from "./caps";
@@ -110,7 +110,7 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
   const idleCutoff = new Date(nowMs - DOOR_IDLE_MS).toISOString();
   const absoluteCutoff = new Date(nowMs - DOOR_ABSOLUTE_MS).toISOString();
   try {
-    await env.DB.batch([
+    const results = await env.DB.batch([
       // Prune (T13): this principal's dead door rows, a bounded number per login.
       env.DB.prepare(
         "DELETE FROM credentials WHERE id IN (SELECT id FROM credentials WHERE principal_id = ? AND type = ? AND " +
@@ -122,10 +122,17 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
           "ORDER BY created_at ASC, id ASC LIMIT MAX(0, (SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL) - ?))",
       ).bind(now, principalId, DOOR_CREDENTIAL_TYPE, principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS - 1),
       env.DB.prepare(
+        // Written only while the hash this login verified is still the stored one, in this one
+        // statement: a password change that lands after the verify leaves no credential behind.
         "INSERT INTO credentials (id, principal_id, type, lookup, secret, caps, protocols, label, created_at, last_used_at, expires_at) " +
-          "VALUES (?, ?, ?, ?, NULL, ?, NULL, 'imap door', ?, ?, ?)",
-      ).bind(id, principalId, DOOR_CREDENTIAL_TYPE, await sha256Hex(value), JSON.stringify(NATIVE_SESSION_CAPS), now, now, expiresAt),
+          "SELECT ?, ?, ?, ?, NULL, ?, NULL, 'imap door', ?, ?, ? " +
+          "WHERE EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0)",
+      ).bind(id, principalId, DOOR_CREDENTIAL_TYPE, await sha256Hex(value), JSON.stringify(NATIVE_SESSION_CAPS), now, now, expiresAt,
+        normalizeUsername(account.username), account.secretHash ?? ""),
     ]);
+    // The password changed (or the account was disabled) after the verify: nothing was minted,
+    // and the answer is the one a wrong password gets.
+    if ((results[2]?.meta?.changes ?? 0) === 0) return authFailed();
   } catch (err) {
     console.error("door credential write failed", err instanceof Error ? err.message : String(err));
     return unavailable();
