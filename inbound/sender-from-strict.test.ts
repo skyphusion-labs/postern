@@ -9,7 +9,7 @@ import { makeFakeEnv } from "./fakes";
 const ME = "m@skyphusion.org";
 const OTHER = "a@skyphusion.org";
 
-async function importAs(identity: string, from: string) {
+async function importAs(identity: string, from: string, folder = "sent") {
   const { env, ctx, rows } = makeFakeEnv({ POSTERN_API_TOKEN: "both-token", POSTERN_API_TOKEN_IMAP: "imap-token" });
   const mime = [
     `From: ${from}`, "To: Friend <friend@example.com>", "Subject: s", "Message-ID: <st1@skyphusion.org>",
@@ -19,12 +19,13 @@ async function importAs(identity: string, from: string) {
     new Request("https://postern.example/api/imap/import", {
       method: "POST",
       headers: { authorization: "Bearer imap-token", "content-type": "application/json" },
-      body: JSON.stringify({ identity, folder: "sent", rawMime: btoa(mime) }),
+      body: JSON.stringify({ identity, folder, rawMime: btoa(mime) }),
     }),
     env,
     ctx,
   );
-  return { status: res.status, stored: rows.some((r) => r.message_id === "st1@skyphusion.org"), mime };
+  const row = rows.find((r) => r.message_id === "st1@skyphusion.org");
+  return { status: res.status, stored: row !== undefined, mime, row };
 }
 
 const REFUSED: [string, string][] = [
@@ -43,6 +44,10 @@ const REFUSED: [string, string][] = [
   ["bare with trailing text", `${ME} (work)`],
   ["atom against bracket", `M<${ME}>`],
   ["no address", "nobody"],
+  // R6: strictFromAddress reads the last bracket pair, bareFromLower reads none (two "<"); only
+  // the bareFromLower compare refuses these.
+  ["quoted name with escaped angle brackets (R6)", `"x \\<${OTHER}\\>" <${ME}>`],
+  ["quoted escaped brackets only (R6)", `"\\<${OTHER}\\>" <${ME}>`],
 ];
 
 describe("Sent import: strict From shape", () => {
@@ -85,4 +90,32 @@ describe("differential: whatever import accepts, postal-mime reads as the caller
     }
     expect(accepted).toBeGreaterThan(20);
   });
+});
+
+describe("archive, trash and junk use the same own-copy decision as sent", () => {
+  const PRIVATE: [string, string][] = [
+    ["R3 value", `(")<${OTHER}>(")<${ME}>`],
+    ["quoted then open paren", `"${OTHER}"(<${ME}>`],
+    ["quoted then semicolon", `"${OTHER}";<${ME}>`],
+    ["paren quote paren", `(")${OTHER}"<${ME}>`],
+    ["escaped brackets (R6)", `"x \\<${OTHER}\\>" <${ME}>`],
+  ];
+  for (const folder of ["archive", "trash", "junk"]) {
+    for (const [label, from] of PRIVATE) {
+      it(`${folder}: ${label} is the caller's inbound row only`, async () => {
+        const r = await importAs(ME, from, folder);
+        expect(r.status, from).toBe(201);
+        expect(r.row?.direction, from).toBe("inbound");
+        expect(r.row?.trusted, from).toBe(0);
+        expect(r.row?.delivered_to, from).not.toContain("friend@example.com");
+        expect(r.row?.delivered_to, from).toContain(ME);
+      });
+    }
+    it(`${folder}: a strictly shaped own From is still an outbound copy to its recipients`, async () => {
+      const r = await importAs(ME, `M <${ME}>`, folder);
+      expect(r.status).toBe(201);
+      expect(r.row?.direction).toBe("outbound");
+      expect(r.row?.delivered_to).toContain("friend@example.com");
+    });
+  }
 });
