@@ -56,6 +56,12 @@ function view(r: TokenRow) {
   return { id: r.id, label: r.label, caps, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at };
 }
 
+/** A response that carries a secret must never be stored by a cache or the browser. */
+function noStore(res: Response): Response {
+  res.headers.set("cache-control", "no-store");
+  return res;
+}
+
 function newValue(): string {
   return HUMAN_TOKEN_PREFIX + b64url(crypto.getRandomValues(new Uint8Array(32)));
 }
@@ -102,7 +108,24 @@ async function usernameOf(env: Env, principalId: string): Promise<string | null>
  * not a second guessing channel (T9). Returns a Response to send on refusal, or null when
  * the password is right.
  */
-async function checkPassword(request: Request, env: Env, principalId: string, body: Record<string, unknown>): Promise<Response | null> {
+async function checkPassword(
+  request: Request,
+  env: Env,
+  principalId: string,
+  body: Record<string, unknown>,
+  action: "token.mint" | "token.rotate",
+  actor: AuditActor,
+): Promise<Response | null> {
+  // A failed re-check is the one refusal worth a row: someone holds a session and does not
+  // know the password. The row carries the reason code only, never the guess.
+  const refuse = async (reason: string, res: Response): Promise<Response> => {
+    try {
+      await auditStatement(env, new Date().toISOString(), { action, outcome: "refused", detail: { reason } }, undefined, actor).run();
+    } catch (err) {
+      console.error("token audit write failed", err instanceof Error ? err.message : String(err));
+    }
+    return res;
+  };
   const password = typeof body.password === "string" ? body.password : "";
   if (!password) throw new AdminError(400, "E_FIELD_MISSING", "password is required", "password");
   const username = await usernameOf(env, principalId);
@@ -112,9 +135,9 @@ async function checkPassword(request: Request, env: Env, principalId: string, bo
   try {
     gate = await gateAttempt(env, keys);
   } catch {
-    return unavailable();
+    return refuse("store_unavailable", unavailable());
   }
-  if (!gate.allowed) return throttled(gate.retryAfter);
+  if (!gate.allowed) return refuse("throttled", throttled(gate.retryAfter));
   let ok: boolean;
   try {
     const cred = await lookup(env, username);
@@ -126,11 +149,11 @@ async function checkPassword(request: Request, env: Env, principalId: string, bo
   try {
     if (!ok) {
       await recordFailure(env, keys, gate);
-      return json({ ok: false, error: "E_AUTH_FAILED" }, 401);
+      return refuse("bad_password", json({ ok: false, error: "E_AUTH_FAILED" }, 401));
     }
     await clearFailures(env, keys, gate);
   } catch {
-    return unavailable();
+    return refuse("store_unavailable", unavailable());
   }
   return null;
 }
@@ -187,7 +210,7 @@ async function mint(request: Request, env: Env, principalId: string, actor: Audi
   const label = parseLabel(body);
   const caps = parseCaps(body);
   const days = parseDays(body);
-  const refused = await checkPassword(request, env, principalId, body);
+  const refused = await checkPassword(request, env, principalId, body, "token.mint", actor);
   if (refused) return refused;
   const value = newValue();
   const id = generateId("crd_");
@@ -210,7 +233,7 @@ async function mint(request: Request, env: Env, principalId: string, actor: Audi
   if ((results[0]?.meta?.changes ?? 0) !== 1) {
     throw new AdminError(409, "E_LIMIT", `at most ${MAX_LIVE_TOKENS} live tokens; revoke one first`);
   }
-  return json({ ok: true, token: value, item: { id, label, caps, createdAt: now, lastUsedAt: null, expiresAt } }, 201);
+  return noStore(json({ ok: true, token: value, item: { id, label, caps, createdAt: now, lastUsedAt: null, expiresAt } }, 201));
 }
 
 async function ownLive(env: Env, principalId: string, id: string): Promise<TokenRow> {
@@ -227,7 +250,7 @@ async function ownLive(env: Env, principalId: string, id: string): Promise<Token
 async function rotate(request: Request, env: Env, principalId: string, id: string, actor: AuditActor): Promise<Response> {
   const body = await readBody(request);
   const old = await ownLive(env, principalId, id);
-  const refused = await checkPassword(request, env, principalId, body);
+  const refused = await checkPassword(request, env, principalId, body, "token.rotate", actor);
   if (refused) return refused;
   const value = newValue();
   const newId = generateId("crd_");
@@ -250,7 +273,7 @@ async function rotate(request: Request, env: Env, principalId: string, id: strin
   );
   const results = await env.DB.batch([revoke, insert, audit]);
   if ((results[1]?.meta?.changes ?? 0) !== 1) throw new AdminError(404, "E_NOT_FOUND", "not found");
-  return json({ ok: true, token: value, item: { ...view({ ...old, id: newId, created_at: now, last_used_at: null, expires_at: expiresAt }) }, replaced: id }, 201);
+  return noStore(json({ ok: true, token: value, item: { ...view({ ...old, id: newId, created_at: now, last_used_at: null, expires_at: expiresAt }) }, replaced: id }, 201));
 }
 
 async function revoke(env: Env, principalId: string, id: string, actor: AuditActor): Promise<Response> {

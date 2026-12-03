@@ -89,6 +89,37 @@ describe("T9: minting", () => {
     expect((await s.call("GET", "/api/messages", { token })).text).not.toContain("for-bob");
   });
 
+  it("the responses that carry a value are never cacheable", async () => {
+    const s = await setup();
+    const minted = await s.mint(s.sa);
+    expect(minted.status).toBe(201);
+    expect(minted.headers.get("cache-control")).toBe("no-store");
+    const rot = await s.call("POST", `/api/tokens/${minted.body.item.id}/rotate`, { session: s.sa, body: { password: PASSWORD } });
+    expect(rot.status).toBe(201);
+    expect(rot.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("a failed password re-check writes a refused audit row with a reason and no secret; a good one writes none", async () => {
+    const s = await setup();
+    const principal = (s.raw.prepare("SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ?").get(A) as Json).principal_id;
+    await s.call("POST", "/api/tokens", { session: s.sa, body: { label: "x", password: "guess-secret-1" } });
+    const t = (await s.mint(s.sa)).body as Json;
+    await s.call("POST", `/api/tokens/${t.item.id}/rotate`, { session: s.sa, body: { password: "guess-secret-2" } });
+    const refused = s.raw.prepare("SELECT action, outcome, actor_kind, actor_id, detail FROM audit_log WHERE outcome = 'refused' ORDER BY id").all() as Json[];
+    expect(refused.map((r) => [r.action, JSON.parse(r.detail).reason])).toEqual([["token.mint", "bad_password"], ["token.rotate", "bad_password"]]);
+    for (const r of refused) {
+      expect(r.actor_kind).toBe("human");
+      expect(r.actor_id).toBe(principal);
+      expect(JSON.stringify(r)).not.toContain("guess-secret");
+    }
+    // a throttled attempt is audited with its own reason
+    let last = 0;
+    for (let i = 0; i < 30 && last !== 429; i++) last = (await s.call("POST", "/api/tokens", { session: s.sa, body: { label: "x", password: "g" + i } })).status;
+    expect(last).toBe(429);
+    const reasons = (s.raw.prepare("SELECT detail FROM audit_log WHERE outcome = 'refused'").all() as Json[]).map((r) => JSON.parse(r.detail).reason);
+    expect(reasons).toContain("throttled");
+  });
+
   it("every credential type except the cookie is refused: token, door credential, static slot", async () => {
     const s = await setup();
     const { token } = (await s.mint(s.sa)).body as { token: string };
