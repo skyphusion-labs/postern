@@ -380,6 +380,9 @@ class ListGlobUsesNamespaceDelimiterTest(unittest.TestCase):
             POSTERN_IMAP_VIEWER_MODE="per_account",
             POSTERN_IMAP_VIEWER_DOMAIN="example.org",
             POSTERN_API_TOKEN_IMAP=IMAP_TOKEN,
+            POSTERN_IMAP_AUTH_MODE="native",
+            POSTERN_API_TOKEN="svc",
+            POSTERN_TRANSPORT_TOKEN="tr",
         )
         reset_cache()
         transport = FakeTransport(

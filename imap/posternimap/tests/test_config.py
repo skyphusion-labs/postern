@@ -69,7 +69,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_imap_token_parses_env(self):
         cfg = Config.from_env(
-            {"POSTERN_API_URL": "https://x", "POSTERN_API_TOKEN_IMAP": "imap-secret"}
+            {"POSTERN_API_URL": "https://x", "POSTERN_API_TOKEN_IMAP": "imap-secret", "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_TRANSPORT_TOKEN": "tr",}
         )
         self.assertEqual(cfg.service_imap_token, "imap-secret")
 

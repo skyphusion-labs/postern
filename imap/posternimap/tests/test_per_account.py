@@ -31,7 +31,10 @@ except ImportError:
 
 
 def _cfg(**over) -> Config:
-    env = {"POSTERN_API_URL": "https://x"}
+    # native mode: per_account viewer tests here derive the viewer from the login text, which
+    # token and fixed mode never do (the viewer there is the Worker's answer, see
+    # test_door_identity).
+    env = {"POSTERN_API_URL": "https://x", "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN": "svc", "POSTERN_API_TOKEN_IMAP": "svc-imap", "POSTERN_TRANSPORT_TOKEN": "tr"}
     env.update(over)
     return Config.from_env(env)
 
@@ -365,6 +368,7 @@ class InboxLensIntegrationTest(unittest.TestCase):
         transport = FakeTransport(msgs, expected_token="tok", page_size=50)
         acct = PosternAccount(cfg, login, "tok")
         acct._client = lambda: PosternClient("https://x", "tok", transport=transport)
+        acct._imap_client = acct._client  # organize writes ride the same fake
         return acct, transport
 
     def test_user_a_cannot_list_user_bs_trash(self):
