@@ -96,7 +96,7 @@ jobs:
       # production is not evidence of anything about production.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
       # #529: test_projection_cross_engine.py shells out to `node` to render
       # inbound/src/rfc822Project.ts directly (it has zero imports of its own, so
       # no npm ci / wrangler / vitest-pool-workers is needed) and asserts byte
