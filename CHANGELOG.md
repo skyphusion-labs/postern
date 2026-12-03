@@ -13,6 +13,12 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+**SMTP door: an idempotency key per accepted DATA transaction (#993).** A resend of the same
+message after an unanswered attempt is the recorded outcome, never a second dispatch. **Requires
+Worker v1.19.0 or later** (send records, #986): roll the Worker before the relay. A Worker 409 is now
+mapped by its error code (in progress 451; outcome unknown 554 with text saying the mail may have
+been sent; other 409 554), with fixed reply text.
+
 ## v1.22.0
 
 MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the

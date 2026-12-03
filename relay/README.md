@@ -110,6 +110,29 @@ self-hostable from a fresh clone.
  relay ──POST /api/send (mailbox API token)──► worker: DKIM-sign + send + store ─► MX
 ```
 
+### A resent message is not sent twice (idempotency key, #993)
+
+The door sends an `idempotencyKey` with every accepted DATA transaction. **It needs Worker
+v1.19.0 or later** (the first release with send records, #986); an older Worker may answer 400
+to the unknown field, which the door turns into a permanent 550 on all mail. Roll the Worker
+before the relay.
+
+The key is `smtp1:` plus a SHA-256 over the canonical login, the bound From, the envelope
+recipients as received, the Message-ID header and the exact DATA bytes (each field length-framed).
+So a client that resends the same message after an unanswered attempt gets the recorded outcome,
+an edited resend is a new send, and two logins that share one From cannot reach each other's
+records. Nothing in it is random or per process, so a restart or a second relay derives the same
+key. The key is not a secret; the Worker scopes the record to the send token and the From.
+
+| Worker answer | SMTP reply |
+|---|---|
+| 200 (new, or `replayed: true`) | 250 |
+| 409 `E_SEND_IN_PROGRESS` | 451, retry later |
+| 409 `E_SEND_OUTCOME_UNKNOWN` | 554: the message may have been sent; do not resend automatically |
+| any other 409 | 554 |
+
+Records live 14 days. A send token rotated between the two attempts makes the resend a new send.
+
 ### Listeners (arbitrary, configurable)
 
 Set `SUBMISSION_LISTENERS` to a comma-separated list of `<addr>:<mode>` entries,
