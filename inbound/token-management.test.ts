@@ -2,7 +2,7 @@
 // Real sqlite through the real handleApi. Mint, list, rotate and revoke are cookie + CSRF
 // only; a minted value then authenticates through the PR 1 resolver.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { handleApi } from "./src/api";
 import { sha256Hex } from "./src/sendidentity";
 import { SESSION_COOKIE, CSRF_COOKIE } from "./src/session";
@@ -319,5 +319,76 @@ describe("operator lever: POST /api/admin/revoke-tokens/{username}", () => {
     const audit = s.raw.prepare("SELECT actor_kind, actor_id FROM audit_log WHERE action = 'user.revoke_tokens'").all() as Json[];
     expect(audit.length).toBe(1);
     expect(audit[0].actor_id).toBe("svc_both");
+  });
+});
+
+describe("#1018 follow-ups on the token routes", () => {
+  it("two rotates of one token in the SAME millisecond: exactly one new token exists", async () => {
+    const s = await setup();
+    const t = ((await s.mint(s.sa)).body as Json).item.id as string;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date());
+      const both = await Promise.all([
+        s.call("POST", `/api/tokens/${t}/rotate`, { session: s.sa, body: { password: PASSWORD } }),
+        s.call("POST", `/api/tokens/${t}/rotate`, { session: s.sa, body: { password: PASSWORD } }),
+      ]);
+      expect(both.map((r) => r.status).sort()).toEqual([201, 404]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM credentials WHERE type = 'human_token' AND revoked_at IS NULL").get() as Json).n).toBe(1);
+  });
+
+  it("revoke-all and the operator revoke each write one audit row with the count, in the same batch as the revoke", async () => {
+    const s = await setup();
+    await s.mint(s.sa);
+    await s.mint(s.sa);
+    const mine = await s.call("DELETE", "/api/tokens", { session: s.sa });
+    expect(mine.body.revoked).toBe(2);
+    await s.mint(s.sb);
+    const op = await s.call("POST", `/api/admin/revoke-tokens/${B}`, { token: OPERATOR });
+    expect(op.status, op.text).toBe(200);
+    expect(op.body.revoked).toBe(1);
+    const rows = s.raw.prepare("SELECT action, actor_kind, actor_id, detail FROM audit_log WHERE action IN ('token.revoke_all','user.revoke_tokens') ORDER BY id").all() as Json[];
+    expect(rows.map((r) => [r.action, r.actor_kind, JSON.parse(r.detail).count ?? JSON.parse(r.detail).revoked])).toEqual([
+      ["token.revoke_all", "human", 2],
+      ["user.revoke_tokens", "service", 1],
+    ]);
+  });
+
+  it("the mint password check locks after repeated wrong passwords, and a right one is admitted once the stated Retry-After has passed", async () => {
+    const s = await setup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date());
+      let last = 0;
+      let retry = 0;
+      for (let i = 0; i < 10 && last !== 429; i++) {
+        const r = await s.call("POST", "/api/tokens", { session: s.sa, body: { label: "x", password: "wrong-" + i } });
+        last = r.status;
+        retry = Number(r.headers.get("retry-after"));
+      }
+      expect(last).toBe(429);
+      expect(retry).toBeGreaterThan(0);
+      expect((await s.mint(s.sa)).status, "still locked at once, even with the right password").toBe(429);
+      vi.setSystemTime(new Date(Date.now() + (retry + 5) * 1000));
+      expect((await s.mint(s.sa)).status, "admitted once the stated Retry-After has passed").toBe(201);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an unreadable throttle store refuses the mint with 503 and writes a refused audit row (store_unavailable)", async () => {
+    const s = await setup();
+    const real = s.env.DB.prepare.bind(s.env.DB);
+    (s.env.DB as { prepare: unknown }).prepare = (sql: string) => {
+      if (sql.includes("webmail_auth_failures")) throw new Error("D1 down");
+      return real(sql);
+    };
+    const res = await s.mint(s.sa);
+    expect(res.status).toBe(503);
+    const rows = s.raw.prepare("SELECT detail FROM audit_log WHERE action = 'token.mint' AND outcome = 'refused'").all() as Json[];
+    expect(rows.map((r) => JSON.parse(r.detail).reason)).toEqual(["store_unavailable"]);
   });
 });
