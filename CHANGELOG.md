@@ -13,7 +13,28 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
-- One password for webmail and IMAP, personal API tokens, and the `door` slot for the IMAP door (#1008). See `docs/ONE-PASSWORD.md` for the guide and the upgrade notes (token and fixed door modes now refuse a door-held service token).
+## v1.22.0
+
+MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the
+`door` slot for the IMAP door (#1008). See `docs/ONE-PASSWORD.md` for the guide.
+
+**Upgrade.**
+
+- **Migrations 0028 and 0029 are new.** `deploy.yml` applies them before the new Worker runs. If you
+  update the Worker by hand, run them first.
+- The IMAP door image changes: roll it on this tag.
+- `POSTERN_API_TOKEN_DOOR` is optional. Unset, door login answers 401 to everyone and the older
+  native setup keeps working unchanged. Set it, with the four older native secrets unset, to run the
+  door on the one password login.
+- **Breaking change:** in `token` and `fixed` door modes the door refuses a door-held service token
+  (`POSTERN_API_TOKEN_IMAP`, `POSTERN_API_TOKEN_DELETE`): setting either is now a startup error. The
+  door acts with the presenting user's own token and takes the identity from the Worker. A token
+  with no bound identity gets no Drafts or APPEND unless `POSTERN_IMAP_TOKEN_IDENTITY` names one
+  address. They stay valid in legacy native, ldap and system modes.
+- **Personal API tokens** (`pst_`): a signed-in user can mint, list, rotate and revoke their own
+  tokens through the API (`/api/tokens`). There is no webmail page for them yet. A password change
+  does not revoke them; the response carries `tokensLive`.
+- Security fixes in sign-in, session and IMAP door identity handling; advisories follow.
 
 ## v1.21.0
 
