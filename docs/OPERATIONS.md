@@ -232,6 +232,10 @@ printf %s "$SECRET" | CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put CA
 #    secret in the inbound-canary Environment as POSTERN_CANARY_SENDER_URL / _SECRET
 ```
 
+The committed `wrangler.jsonc` is a template: the operator's deployed copy differs from it in exactly
+two fields, the canary address in `destination_address` and in `vars.CANARY_TO`. Keep your deployed
+copy (with the real address) out of the repository, in your own escrow.
+
 Properties and limits, stated plainly:
 
 - **A missing secret is red**, not a skip, on the home repository.
