@@ -154,6 +154,7 @@ interface SessionRow {
   // From the LEFT JOIN on smtp_credentials (#790): null when the account row is gone.
   cred_username: string | null;
   cred_disabled: number | null;
+  cred_from: string | null;
 }
 
 // --- opaque id + hashing ----------------------------------------------------
@@ -331,7 +332,7 @@ export async function resolveSession(env: Env, rawId: string): Promise<SessionRe
   // just after the disable ended the sessions.
   const row = await env.DB.prepare(
     `SELECT s.id_hash, s.identity, s.display_name, s.caps, s.csrf_hash, s.issued_at, s.last_seen_at,
-            s.expires_at, s.revoked, s.username, s.principal_id, c.username AS cred_username, c.disabled AS cred_disabled
+            s.expires_at, s.revoked, s.username, s.principal_id, c.username AS cred_username, c.disabled AS cred_disabled, c.from_addr AS cred_from
        FROM webmail_sessions s LEFT JOIN smtp_credentials c ON c.username = s.username
       WHERE s.id_hash = ? LIMIT 1`,
   )
@@ -340,6 +341,9 @@ export async function resolveSession(env: Env, rawId: string): Promise<SessionRe
   if (!row) return null;
   if (row.revoked) return null;
   if (row.username !== null && (row.cred_username === null || row.cred_disabled === 1)) return null;
+  // The address the session stores must be the account's current From: a row written on an
+  // address the operator has since changed (by any path) does not resolve.
+  if (row.username !== null && row.cred_from !== row.identity) return null;
 
   const now = Date.now();
   const expMs = Date.parse(row.expires_at);
