@@ -352,7 +352,8 @@ cd inbound/canary-sender
 CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler deploy
 printf %s "$SECRET" | CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put CANARY_SENDER_SECRET
 # 3. put the Worker URL (https://postern-canary-sender.<subdomain>.workers.dev/send) and the same
-#    secret in the inbound-canary Environment as POSTERN_CANARY_SENDER_URL / _SECRET
+#    secret in the inbound-canary Environment as POSTERN_CANARY_SENDER_URL / _SECRET.
+#    The URL must END in /send: the bare origin answers 404 and the canary reads RED.
 ```
 
 The committed `wrangler.jsonc` is a template: the operator's deployed copy differs from it in exactly
@@ -367,6 +368,10 @@ Properties and limits, stated plainly:
   token, run by you). It matches only `postern-canary ` plus 32 lowercase hex characters.
 - **The log prints status codes, counts and the first 8 characters of the nonce.** No address,
   subject, body or token.
+- **An Email Routing change takes up to about a minute to apply.** Measured on 2026-12-03 (#987):
+  runs sent within seconds of a rule change still saw the old rule; every run sent more than a
+  minute later saw the new one. Do not judge the canary within 2 minutes of a routing change, and
+  confirm a single red run before you page on it.
 - **It does not alarm if it stops running.** GitHub disables scheduled workflows on a
   repository with no activity for 60 days, and an Actions outage skips runs. A dead canary
   reads like a green one. Look at the run history, or add an outside dead-man check.
