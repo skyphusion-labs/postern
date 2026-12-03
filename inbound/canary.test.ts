@@ -71,12 +71,12 @@ describe("C1 a missing secret is RED, not a skip", () => {
     const orig = console.log; console.log = (l: string) => { lines.push(String(l)); };
     let sent = 0;
     try {
-      const env = { ...full, POSTERN_CANARY_SMTP_PASS: "" };
-      const code = await canary.run(env, { get: async () => { throw new Error("no"); }, sendProbe: () => { sent++; return 0; }, sleep: async () => {}, now: () => 0 });
+      const env = { ...full, POSTERN_CANARY_CF_TOKEN: "" };
+      const code = await canary.run(env, { get: async () => { throw new Error("no"); }, sendProbe: async () => { sent++; return { ok: true, status: 200, counts: { delivered: 0, queued: 1, bounced: 0 } }; }, sleep: async () => {}, now: () => 0 });
       expect(code).toBe(1);
     } finally { console.log = orig; }
     expect(sent).toBe(0);
-    expect(lines.join("\n")).toContain("POSTERN_CANARY_SMTP_PASS");
+    expect(lines.join("\n")).toContain("POSTERN_CANARY_CF_TOKEN");
   });
 });
 
@@ -84,8 +84,7 @@ describe("run(): the whole decision path with injected IO", () => {
   const SECRET_TOKEN = "pstn_supersecrettokenvalue";
   const env = {
     POSTERN_CANARY_BASE_URL: "https://mail.example.com", POSTERN_CANARY_READ_TOKEN: SECRET_TOKEN,
-    POSTERN_CANARY_TO: ADDR, POSTERN_CANARY_SMTP_URL: "smtps://smtp.example.net:465",
-    POSTERN_CANARY_SMTP_USER: "sender-user", POSTERN_CANARY_SMTP_PASS: "sender-pass-value",
+    POSTERN_CANARY_TO: ADDR, POSTERN_CANARY_CF_ACCOUNT_ID: "acct0123456789abcdef", POSTERN_CANARY_CF_TOKEN: "cf-sender-token-value",
     POSTERN_CANARY_FROM: "probe@sender.example.net", POSTERN_CANARY_TIMEOUT_MS: "30", POSTERN_CANARY_POLL_MS: "1",
   };
   const goodWho = { status: 200, date: "Thu, 03 Dec 2026 12:00:00 GMT",
@@ -98,6 +97,7 @@ describe("run(): the whole decision path with injected IO", () => {
     try { code = await canary.run(env, io); } finally { console.log = orig; }
     return { code, log: lines.join("\n") };
   }
+  const SENT_OK = { ok: true, status: 200, counts: { delivered: 0, queued: 1, bounced: 0 } };
   const clock = () => { let t = 0; return () => (t += 10); };
 
   it("GREEN only when a fresh matching inbound row appears", async () => {
@@ -105,7 +105,7 @@ describe("run(): the whole decision path with injected IO", () => {
     const { code, log } = await drive({
       get: async (_b: string, path: string) => path.startsWith("/api/whoami") ? goodWho : {
         status: 200, json: { items: [{ subject: `postern-canary ${nonce}`, direction: "inbound", receivedAt: "2026-12-03T12:00:09Z" }] } },
-      sendProbe: (_e: unknown, n: string) => { nonce = n; return 0; }, sleep: async () => {}, now: clock(),
+      sendProbe: async (_e: unknown, n: string) => { nonce = n; return SENT_OK; }, sleep: async () => {}, now: clock(),
     });
     expect(code).toBe(0);
     expect(log).toContain("canary GREEN");
@@ -115,20 +115,20 @@ describe("run(): the whole decision path with injected IO", () => {
     const { code, log } = await drive({
       get: async (_b: string, path: string) => path.startsWith("/api/whoami") ? goodWho : {
         status: 200, json: { items: [{ subject: "a subject someone wrote", from: "person@elsewhere.example", direction: "inbound", receivedAt: "2026-12-03T12:00:09Z" }] } },
-      sendProbe: () => 0, sleep: async () => {}, now: clock(),
+      sendProbe: async () => SENT_OK, sleep: async () => {}, now: clock(),
     });
     expect(code).toBe(1);
     expect(log).toContain("canary RED");
-    for (const leak of [ADDR, "canary@", "a subject someone wrote", "person@elsewhere", SECRET_TOKEN, "sender-pass-value", "sender-user", "probe@sender", "smtp.example.net", '"subject"']) {
+    for (const leak of [ADDR, "canary@", "a subject someone wrote", "person@elsewhere", SECRET_TOKEN, "cf-sender-token-value", "acct0123456789abcdef", "probe@sender", '"subject"']) {
       expect(log, `log must not contain ${leak}`).not.toContain(leak);
     }
   });
 
-  it("RED when the sender hands off nothing (smtp exit != 0), and it never polls", async () => {
+  it("RED when the sender refuses the probe (HTTP 403), and it never polls", async () => {
     let listed = 0;
     const { code } = await drive({
       get: async (_b: string, path: string) => { if (path.startsWith("/api/whoami")) return goodWho; listed++; return { status: 200, json: { items: [] } }; },
-      sendProbe: () => 67, sleep: async () => {}, now: clock(),
+      sendProbe: async () => ({ ok: false, status: 403, counts: { delivered: 0, queued: 0, bounced: 0 } }), sleep: async () => {}, now: clock(),
     });
     expect(code).toBe(1);
     expect(listed).toBe(0);
@@ -138,7 +138,7 @@ describe("run(): the whole decision path with injected IO", () => {
     let sent = 0;
     const { code, log } = await drive({
       get: async () => ({ ...goodWho, json: { ...goodWho.json, identityScope: { kind: "estate" } } }),
-      sendProbe: () => { sent++; return 0; }, sleep: async () => {}, now: clock(),
+      sendProbe: async () => { sent++; return SENT_OK; }, sleep: async () => {}, now: clock(),
     });
     expect(code).toBe(1);
     expect(sent).toBe(0);
@@ -146,7 +146,7 @@ describe("run(): the whole decision path with injected IO", () => {
   });
 
   it("RED when the worker gives no usable Date header", async () => {
-    const { code } = await drive({ get: async () => ({ ...goodWho, date: null }), sendProbe: () => 0, sleep: async () => {}, now: clock() });
+    const { code } = await drive({ get: async () => ({ ...goodWho, date: null }), sendProbe: async () => SENT_OK, sleep: async () => {}, now: clock() });
     expect(code).toBe(1);
   });
 });
@@ -192,14 +192,30 @@ describe("C3 whoamiProblem against the REAL worker", () => {
   });
 });
 
-describe("message and curl config", () => {
-  it("the probe carries the exact subject and a fixed body", () => {
-    const m = canary.buildMessage({ from: "a@x.example", to: ADDR, nonce: NONCE });
-    expect(m).toContain(`Subject: postern-canary ${NONCE}\r\n`);
+describe("Email Sending request and response", () => {
+  it("the request body carries the exact nonce subject, a fixed text and nothing else of ours", () => {
+    const b = canary.sendBody({ from: "probe@sender.example.net", to: ADDR, nonce: NONCE });
+    expect(b.subject).toBe(`postern-canary ${NONCE}`);
+    expect(b.from.address).toBe("probe@sender.example.net");
+    expect(b.to).toBe(ADDR);
+    expect(Object.keys(b).sort()).toEqual(["from", "subject", "text", "to"]);
   });
-  it("the curl config strips quotes and newlines from values", () => {
-    const c = canary.curlConfig({ url: "smtps://h:465", user: "u", pass: 'p"\nq', from: "f@x", to: "t@x", file: "/tmp/m" });
-    expect(c).not.toMatch(/\nq/);
-    expect(c).toContain('user = "u:pq"');
+  it("readSendResponse is ok only on 200, success true, nothing bounced and something accepted", () => {
+    const good = { success: true, result: { delivered: [ADDR], permanent_bounces: [], queued: [] } };
+    expect(canary.readSendResponse(200, good).ok).toBe(true);
+    expect(canary.readSendResponse(200, { success: true, result: { delivered: [], permanent_bounces: [], queued: [ADDR] } }).ok).toBe(true);
+  });
+  it("RED controls: a bounce, an empty result, success false, a non-200 and junk are all not ok", () => {
+    const base = { success: true, result: { delivered: [ADDR], permanent_bounces: [], queued: [] } };
+    expect(canary.readSendResponse(200, { ...base, result: { ...base.result, permanent_bounces: [ADDR] } }).ok).toBe(false);
+    expect(canary.readSendResponse(200, { success: true, result: { delivered: [], permanent_bounces: [], queued: [] } }).ok).toBe(false);
+    expect(canary.readSendResponse(200, { ...base, success: false }).ok).toBe(false);
+    expect(canary.readSendResponse(403, base).ok).toBe(false);
+    expect(canary.readSendResponse(200, null).ok).toBe(false);
+    expect(canary.readSendResponse(0, undefined).counts).toEqual({ delivered: 0, queued: 0, bounced: 0 });
+  });
+  it("the response reading reports counts only, never an address", () => {
+    const r = canary.readSendResponse(200, { success: true, result: { delivered: [ADDR], permanent_bounces: [], queued: [] } });
+    expect(JSON.stringify(r)).not.toContain("@");
   });
 });

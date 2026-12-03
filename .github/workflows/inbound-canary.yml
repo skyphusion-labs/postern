@@ -14,10 +14,13 @@ name: inbound-canary
 #                              bound to the ONE canary address. No send, organize or delete. The canary
 #                              refuses to run (red) if /api/whoami says otherwise.
 #   POSTERN_CANARY_TO          that canary address
-#   POSTERN_CANARY_SMTP_URL    a sender OUTSIDE our Cloudflare account,
-#   POSTERN_CANARY_SMTP_USER / POSTERN_CANARY_SMTP_PASS   its credential
-#   POSTERN_CANARY_FROM        the probe's From (a domain NOT in TRUSTED_SENDER_DOMAINS)
-# No Cloudflare token, and nothing with Email Routing write, is used here.
+#   POSTERN_CANARY_CF_ACCOUNT_ID, POSTERN_CANARY_CF_TOKEN   Cloudflare Email Sending, token
+#                              scoped to Email Sending on ONE sender zone
+#   POSTERN_CANARY_FROM        the probe's From, an address on that sender zone, which is
+#                              NOT the canary's mail domain, NOT the outbound smoke's From
+#                              domain and NOT in TRUSTED_SENDER_DOMAINS
+# The one Cloudflare credential here only sends. Nothing with Email Routing write, and no
+# delete token, is used.
 #
 # A missing secret is RED on the home repository, never a skip (C1). Forks skip because
 # they have no such Environment.
@@ -58,8 +61,7 @@ jobs:
           POSTERN_CANARY_BASE_URL: ${{ secrets.POSTERN_CANARY_BASE_URL }}
           POSTERN_CANARY_READ_TOKEN: ${{ secrets.POSTERN_CANARY_READ_TOKEN }}
           POSTERN_CANARY_TO: ${{ secrets.POSTERN_CANARY_TO }}
-          POSTERN_CANARY_SMTP_URL: ${{ secrets.POSTERN_CANARY_SMTP_URL }}
-          POSTERN_CANARY_SMTP_USER: ${{ secrets.POSTERN_CANARY_SMTP_USER }}
-          POSTERN_CANARY_SMTP_PASS: ${{ secrets.POSTERN_CANARY_SMTP_PASS }}
+          POSTERN_CANARY_CF_ACCOUNT_ID: ${{ secrets.POSTERN_CANARY_CF_ACCOUNT_ID }}
+          POSTERN_CANARY_CF_TOKEN: ${{ secrets.POSTERN_CANARY_CF_TOKEN }}
           POSTERN_CANARY_FROM: ${{ secrets.POSTERN_CANARY_FROM }}
         run: node scripts/canary.mjs

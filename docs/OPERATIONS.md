@@ -192,8 +192,8 @@ Each run (every 30 minutes):
    whole estate, so mint the canary identity with `"ownRead": true` (SEND-IDENTITIES.md section 10),
    which pins it to its own address whatever `AGENT_READ_SCOPE` says.
 2. Takes the run start from the worker's own `Date` header (no runner clock skew).
-3. Sends one probe through an SMTP account you hold at a third party (curl over SMTPS,
-   no dependency), subject `postern-canary <32 hex chars from 16 random bytes>`.
+3. Sends one probe through the Cloudflare Email Sending REST API from a zone that is not the
+   canary's mail domain (no postern code in the path), subject `postern-canary <32 hex chars from 16 random bytes>`.
 4. Polls `GET /api/messages?direction=inbound` for up to 4 minutes for a row whose subject
    equals that exact string, whose direction is `inbound`, and whose server `receivedAt` is
    later than the run start. Old mail, a partial match or an outbound row never passes.
@@ -206,8 +206,8 @@ secrets are the wrong place):
 | `POSTERN_CANARY_BASE_URL` | the worker origin |
 | `POSTERN_CANARY_TO` | a dedicated address on your domain that Email Routing delivers to the worker |
 | `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` and `ownRead:true` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
-| `POSTERN_CANARY_SMTP_URL`, `_USER`, `_PASS` | a free SMTP account outside Cloudflare |
-| `POSTERN_CANARY_FROM` | that account's address; its domain must **not** be in `TRUSTED_SENDER_DOMAINS` |
+| `POSTERN_CANARY_CF_ACCOUNT_ID`, `POSTERN_CANARY_CF_TOKEN` | the Cloudflare account that sends, and a token scoped to Email Sending on one sender zone |
+| `POSTERN_CANARY_FROM` | an address on that sender zone. The zone must not be the canary's mail domain, must not be the outbound smoke's From domain, and must not be in `TRUSTED_SENDER_DOMAINS` |
 
 Properties and limits, stated plainly:
 
@@ -224,7 +224,10 @@ Properties and limits, stated plainly:
   `direction=inbound` rows directly (`POST /ingest`, `/api/imap/import`). They are trusted
   parties and the canary accepts that. An outsider can make it green only by delivering real
   mail through MX, which is a true reading.
-- **It proves the route, not the sender's reputation.** One provider path is one vantage.
+- **One provider, stated.** The probe shares no Postern code with outbound, but a Cloudflare
+  Email Sending outage reads as a false RED, never a false GREEN. Whether the probe crosses public
+  MX into Email Routing is not assumed: break only the canary address's routing and the canary
+  must go red, then restore it (the injection control on #987).
 
 ### 4.4 Logs and capacity (inside)
 

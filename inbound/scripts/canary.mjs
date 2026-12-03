@@ -18,23 +18,24 @@
 //       identity under AGENT_READ_SCOPE unset or estate reads the whole estate unless it
 //       was minted with ownRead:true (#987), and that is caught here, not assumed.
 //   C4  public logs: status codes, counts and an 8-character nonce prefix only. No
-//       response body, address, subject, token or SMTP transcript is ever printed.
+//       response body, address, subject, token, account id or provider message is ever printed.
 //
 // Environment (all required; names only appear in the log when one is missing):
 //   POSTERN_CANARY_BASE_URL     https://<worker origin>
 //   POSTERN_CANARY_READ_TOKEN   token of a runtime identity: scopes ["read"], one address
 //   POSTERN_CANARY_TO           that one address (the canary mailbox)
-//   POSTERN_CANARY_SMTP_URL     e.g. smtps://smtp.example.net:465 (a third party, outside
-//                               our Cloudflare account)
-//   POSTERN_CANARY_SMTP_USER / POSTERN_CANARY_SMTP_PASS   its credential
-//   POSTERN_CANARY_FROM         envelope and header From for the probe
+//   POSTERN_CANARY_CF_ACCOUNT_ID  the Cloudflare account that sends the probe
+//   POSTERN_CANARY_CF_TOKEN       a token scoped to Email Sending on ONE sender zone, nothing else
+//   POSTERN_CANARY_FROM           the probe From, an address on that sender zone. The zone is
+//                                 NOT the canary's mail domain and NOT the outbound smoke's
+//                                 From domain, and is not in TRUSTED_SENDER_DOMAINS.
+// The probe goes out through the Cloudflare Email Sending REST API (no postern code in the
+// path). If that provider is down the canary shares only the provider, which gives a false
+// RED, never a false GREEN. Whether the probe really crosses public MX into Email Routing
+// is what the injected-failure control proves; it is not assumed.
 // Optional: POSTERN_CANARY_TIMEOUT_MS (default 240000), POSTERN_CANARY_POLL_MS (10000).
 
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const SUBJECT_PREFIX = "postern-canary ";
@@ -44,9 +45,8 @@ export const REQUIRED_ENV = [
   "POSTERN_CANARY_BASE_URL",
   "POSTERN_CANARY_READ_TOKEN",
   "POSTERN_CANARY_TO",
-  "POSTERN_CANARY_SMTP_URL",
-  "POSTERN_CANARY_SMTP_USER",
-  "POSTERN_CANARY_SMTP_PASS",
+  "POSTERN_CANARY_CF_ACCOUNT_ID",
+  "POSTERN_CANARY_CF_TOKEN",
   "POSTERN_CANARY_FROM",
 ];
 
@@ -102,38 +102,23 @@ export function findProbe(items, nonce, runStartMs) {
   return { ok: false, reason: sawStale ? "stale" : sawOutbound ? "wrong-direction" : "no-row" };
 }
 
-/** Build the probe message. Fixed text; nothing from the environment but the addresses. */
-export function buildMessage({ from, to, nonce, now = new Date() }) {
-  const lines = [
-    `From: ${from}`,
-    `To: ${to}`,
-    `Subject: ${subjectFor(nonce)}`,
-    `Date: ${now.toUTCString().replace("GMT", "+0000")}`,
-    `Message-ID: <canary-${nonce}@canary.invalid>`,
-    "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=utf-8",
-    "",
-    "Postern inbound canary probe. Safe to delete.",
-    "",
-  ];
-  return lines.join("\r\n");
+/** The Email Sending REST request body. Fixed text; nothing from the environment but the addresses. */
+export function sendBody({ from, to, nonce }) {
+  return {
+    from: { address: from, name: "Postern canary" },
+    to,
+    subject: subjectFor(nonce),
+    text: "Postern inbound canary probe. Safe to delete.",
+  };
 }
 
-/** curl config text. Written to a 0600 file so no credential is ever on a command line. */
-export function curlConfig({ url, user, pass, from, to, file }) {
-  const q = (v) => `"${String(v).replace(/[\\"\r\n]/g, "")}"`;
-  return [
-    `url = ${q(url)}`,
-    `user = ${q(`${user}:${pass}`)}`,
-    `mail-from = ${q(from)}`,
-    `mail-rcpt = ${q(to)}`,
-    `upload-file = ${q(file)}`,
-    "ssl-reqd",
-    "silent",
-    "show-error",
-    "max-time = 60",
-    "",
-  ].join("\n");
+/** Pure reading of an Email Sending response: ok only on HTTP 200, success true, and no permanent bounce. */
+export function readSendResponse(status, json) {
+  const r = json && typeof json === "object" ? json.result ?? {} : {};
+  const count = (k) => (Array.isArray(r[k]) ? r[k].length : 0);
+  const counts = { delivered: count("delivered"), queued: count("queued"), bounced: count("permanent_bounces") };
+  const ok = status === 200 && json?.success === true && counts.bounced === 0 && counts.delivered + counts.queued > 0;
+  return { ok, status, counts };
 }
 
 function log(line) { console.log(line); }
@@ -148,27 +133,21 @@ async function get(base, path, token) {
   return { status: res.status, json, date: res.headers.get("date") };
 }
 
-function sendProbe(env, nonce) {
-  const dir = mkdtempSync(join(tmpdir(), "canary-"));
+async function sendProbe(env, nonce) {
+  let res;
   try {
-    const msgFile = join(dir, "msg.eml");
-    const cfgFile = join(dir, "curl.cfg");
-    writeFileSync(msgFile, buildMessage({ from: env.POSTERN_CANARY_FROM, to: env.POSTERN_CANARY_TO, nonce }), { mode: 0o600 });
-    writeFileSync(cfgFile, curlConfig({
-      url: env.POSTERN_CANARY_SMTP_URL,
-      user: env.POSTERN_CANARY_SMTP_USER,
-      pass: env.POSTERN_CANARY_SMTP_PASS,
-      from: env.POSTERN_CANARY_FROM,
-      to: env.POSTERN_CANARY_TO,
-      file: msgFile,
-    }), { mode: 0o600 });
-    // stdout/stderr are captured and DISCARDED: curl's message can carry a host or an
-    // address, and C4 allows the exit code only.
-    const r = spawnSync("curl", ["--config", cfgFile], { stdio: ["ignore", "pipe", "pipe"], timeout: 90000 });
-    return r.status ?? 255;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.POSTERN_CANARY_CF_ACCOUNT_ID)}/email/sending/send`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.POSTERN_CANARY_CF_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify(sendBody({ from: env.POSTERN_CANARY_FROM, to: env.POSTERN_CANARY_TO, nonce })),
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch {
+    return { ok: false, status: 0, counts: { delivered: 0, queued: 0, bounced: 0 } };
   }
+  let json = null;
+  try { json = await res.json(); } catch { /* never printed */ }
+  return readSendResponse(res.status, json);
 }
 
 export async function run(env = process.env, io = { get, sendProbe, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), now: Date.now }) {
@@ -197,9 +176,9 @@ export async function run(env = process.env, io = { get, sendProbe, sleep: (ms) 
 
   const nonce = makeNonce();
   log(`canary nonce=${nonceTag(nonce)}`);
-  const code = io.sendProbe(env, nonce);
-  log(`smtp send exit=${code}`);
-  if (code !== 0) { log("canary RED: the external probe could not be handed to the sender"); return 1; }
+  const sent = await io.sendProbe(env, nonce);
+  log(`send status=${sent.status} delivered=${sent.counts.delivered} queued=${sent.counts.queued} bounced=${sent.counts.bounced}`);
+  if (!sent.ok) { log("canary RED: the external probe could not be handed to the sender"); return 1; }
 
   const t0 = io.now();
   let polls = 0;
