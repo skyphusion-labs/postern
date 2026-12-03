@@ -259,6 +259,21 @@
       ],
       "note": "#853: mark a thread human-only on the session's own address: no agent reads, quotes, organizes or replies into the owner's mail in it. 201 on create, 200 on a repeat; a thread with none of the owner's mail is the same 404 as an unknown one. Audited (delegation.exclude, actor human)"
     },
+    "tokens-mint": {
+      "body": [
+        "label",
+        "caps",
+        "expiresInDays",
+        "password"
+      ],
+      "note": "#1008: mint a personal token (value returned once). Re-checks the password on the sign-in throttle; caps a subset of read, send, delete, organize (default read, send); expiry 1 to 365 days (default 90); at most 10 live. Audited (token.mint)"
+    },
+    "tokens-rotate": {
+      "body": [
+        "password"
+      ],
+      "note": "#1008: a new value with the same label and caps; the old one is revoked in the same batch. Another principal's id is the same 404 as a missing one. Audited (token.rotate)"
+    },
     "self-audit": {
       "query": [
         "limit",

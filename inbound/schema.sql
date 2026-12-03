@@ -360,6 +360,8 @@ CREATE TABLE IF NOT EXISTS credentials (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_lookup ON credentials(type, lookup) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_credentials_principal ON credentials(principal_id, id);
+-- Live credentials of one type per principal (migration 0028, #1008): the live-count and revoke-all queries.
+CREATE INDEX IF NOT EXISTS idx_credentials_type_principal ON credentials(principal_id, type) WHERE revoked_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS principal_addresses (
   address      TEXT PRIMARY KEY,
