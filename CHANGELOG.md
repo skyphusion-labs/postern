@@ -13,7 +13,37 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.19.0
+
+MINOR (2026-12-03). A caller can now recover the outcome of a send (#986), and an agent
+identity can be held to its own address on an estate-read deploy (#987).
+
+**Upgrade.**
+
+- **One migration: `0026_send_records.sql`, additive.** It creates the `send_records` table.
+  The #112 deploy gate applies it with the release. No backfill.
+- No new binding, var or secret.
+- **Send responses change.** `POST /api/send`, reply and draft send gain `sendId`, `state`,
+  `sentCopy` and `replayed`. A send the provider accepted whose Sent-copy save then failed now
+  answers **200 with `sentCopy: false` and `threadId: null`** (it answered a retryable 5xx before,
+  which made clients send again). A client that reads `threadId` must accept `null`.
+- **Mint is stricter.** `POST /api/admin/identities` answers 400 on any body field it does not
+  list. The python client, the docs examples and the installer send only listed fields.
+
+### Added
+
+- **Durable send record (#986).** An optional `idempotencyKey` on send, reply and draft send.
+  The record is written before dispatch; concurrent submissions and retries with one key
+  reconcile to one record and never dispatch twice. States are `pending`, `accepted`, `failed`
+  and `unknown`; only a certain refusal (relay 400, 401, 413) is `failed`, and `unknown` never
+  re-dispatches. `GET /api/sends/{sendId}` reads a record, only for the credential that made the
+  send; any other id is the same 404. The record holds no address, subject or body and is kept 14
+  days. The python client gains `idempotency_key` and `get_send`. Cloudflare's `send_email`
+  binding offers no provider idempotency, so the dedupe is in D1.
 - **Per-identity own-address read (#987).** A runtime agent identity minted with `ownRead: true`, or a registry entry carrying `"ownRead": true`, reads only its own address (plus its role queues) even under an unset or `estate` `AGENT_READ_SCOPE`. Additive: the default and the operator flag are unchanged; it fails closed on an unknown registry value. Used by the inbound canary reader. Stored as one extra string in the existing `scopes` column (no migration); a worker older than this change ignores it. Mint now answers 400 on any field it does not list, and a registry key that reads as `ownRead` ignoring case and punctuation is the flag, so a misspelling cannot leave a credential estate-wide.
+
+### Security
+
 - **Security (deps).** `inbound` forces `ws` to `^8.23.0` with an npm override (GHSA-37g9-w4hg-h9qr; miniflare pins 8.21.0). `mcp` moves `cross-spawn` to 7.1.2 (GHSA-ghv9-86vm-4v8m). Both were dev-toolchain only (#984).
 
 ## v1.18.0
