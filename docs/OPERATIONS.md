@@ -191,6 +191,9 @@ Each run (every 30 minutes):
    holds no delegation. A read identity under `AGENT_READ_SCOPE` unset or `estate` reads the
    whole estate, so mint the canary identity with `"ownRead": true` (SEND-IDENTITIES.md section 10),
    which pins it to its own address whatever `AGENT_READ_SCOPE` says.
+   Setup must check that the MINT RESPONSE carries `"ownRead": true` before the token goes into
+   the Environment: a worker older than the flag answers 201 and drops it. This check runs on every
+   run, so a later rollback of the worker is a red canary, never a quietly estate-wide token.
 2. Takes the run start from the worker's own `Date` header (no runner clock skew).
 3. Sends one probe through the Cloudflare Email Sending REST API from a zone that is not the
    canary's mail domain (no postern code in the path), subject `postern-canary <32 hex chars from 16 random bytes>`.
