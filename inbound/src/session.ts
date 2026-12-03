@@ -272,6 +272,12 @@ export async function insertSession(env: Env, account: AuthenticatedAccount): Pr
 // exceptIdHash keeps one session out of the sweep (change password: the caller's own
 // session is ROTATED, not ended, so it is neither deleted here nor counted, contract
 // 1.10.5).
+//
+// #1008 (T8): the account's IMAP door credentials end here too, at every one of the call
+// sites, so a password change, an operator reset, a From change, a delete and the legacy
+// rotate and delete all drop a door connection's credential, not just the browser sessions.
+// Personal API tokens are NOT ended here: a password change leaves them live by design (T10),
+// and revoke-all is the lever. The count returned is browser sessions only.
 export async function endUserSessions(
   env: Env,
   username: string,
@@ -286,6 +292,14 @@ export async function endUserSessions(
     : await env.DB.prepare("DELETE FROM webmail_sessions WHERE " + where + " AND id_hash != ?")
         .bind(normalizeUsername(username), identity, exceptIdHash)
         .run();
+  // Matched through the password credential row whatever its state, so a delete (which has
+  // already revoked it) still reaches the principal's door rows.
+  await env.DB.prepare(
+    "UPDATE credentials SET revoked_at = ? WHERE type = 'door' AND revoked_at IS NULL AND principal_id IN " +
+      "(SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ?)",
+  )
+    .bind(new Date().toISOString(), normalizeUsername(username))
+    .run();
   return res.meta?.changes ?? 0;
 }
 

@@ -12,7 +12,7 @@
 // authenticateAccount (a legacy pbkdf2 row verifies and re-hashes on first good sign-in, T14).
 // /api/smtp-auth is untouched: it keeps its exact contract and mints nothing (T13).
 
-import { json, generateId, b64url } from "./adminkit";
+import { json, generateId, b64url, auditStatement, type AuditActor } from "./adminkit";
 import { authenticateAccount } from "./smtpcreds";
 import { attemptKeysFor, clearFailures, gateAttempt, recordFailure, releaseAttempt } from "./auththrottle";
 import { ensureHumanPrincipal } from "./principals";
@@ -21,6 +21,8 @@ import { sha256Hex } from "./sendidentity";
 import { throttled, unavailable, webmailAuthBackend } from "./session";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
 import { DOOR_ABSOLUTE_MS, DOOR_CREDENTIAL_PREFIX, DOOR_CREDENTIAL_TYPE, DOOR_IDLE_MS } from "./humancred";
+
+const DOOR_ACTOR: AuditActor = { kind: "service", id: "svc_door" };
 
 /** Live door credentials one principal may hold; a login past this revokes the oldest. */
 export const MAX_LIVE_DOOR_CREDENTIALS = 20;
@@ -128,6 +130,14 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
     console.error("door credential write failed", err instanceof Error ? err.message : String(err));
     return unavailable();
   }
+  // One audit row per successful login (no password, no credential, no client address). A
+  // failed guess is NOT audited: it is attacker-driven volume, and the throttle table already
+  // records it. The actor is the door slot, the target is the human principal.
+  try {
+    await auditStatement(env, now, { action: "door.login", targetKind: "principal", targetId: principalId, outcome: "ok" }, undefined, DOOR_ACTOR).run();
+  } catch (err) {
+    console.error("door login audit write failed", err instanceof Error ? err.message : String(err));
+  }
   const identity: { from: string; displayName?: string } = { from: account.fromAddr };
   if (account.displayName) identity.displayName = account.displayName;
   return json({ ok: true, credential: value, identity, expiresIn: Math.floor(DOOR_IDLE_MS / 1000) });
@@ -143,8 +153,17 @@ export async function handleDoorLogout(
   if (!id) {
     return json({ ok: false, error: "E_DOOR_CREDENTIAL_REQUIRED", message: "logout ends a door credential; present one" }, 403);
   }
+  const now = new Date().toISOString();
+  const row = await env.DB.prepare("SELECT principal_id FROM credentials WHERE id = ? AND type = ?").bind(id, DOOR_CREDENTIAL_TYPE).first<{ principal_id: string }>();
   await env.DB.prepare("UPDATE credentials SET revoked_at = ? WHERE id = ? AND type = ? AND revoked_at IS NULL")
-    .bind(new Date().toISOString(), id, DOOR_CREDENTIAL_TYPE)
+    .bind(now, id, DOOR_CREDENTIAL_TYPE)
     .run();
+  if (row) {
+    try {
+      await auditStatement(env, now, { action: "door.logout", targetKind: "credential", targetId: id, outcome: "ok" }, undefined, { kind: "human", id: row.principal_id }).run();
+    } catch (err) {
+      console.error("door logout audit write failed", err instanceof Error ? err.message : String(err));
+    }
+  }
   return json({ ok: true });
 }

@@ -362,3 +362,171 @@ describe("secrets stay out of the log", () => {
     expect(seen).not.toContain(good.body.credential);
   });
 });
+
+describe("T8: door credentials end wherever a session ends (all six endUserSessions sites)", () => {
+  const live = async (s: Awaited<ReturnType<typeof setup>>, cred: string) => (await s.call("GET", "/api/whoami", { token: cred })).status;
+
+  it("1. the user's own password change", async () => {
+    const s = await setup();
+    const cred = await s.doorFor(A);
+    const other = await s.doorFor(B);
+    const token = ((await s.call("POST", "/api/tokens", { session: await s.signIn(A), body: { label: "t", password: PASSWORD } })).body as Json).token as string;
+    expect(await live(s, cred)).toBe(200);
+    const changed = await s.call("POST", "/api/session/password", { session: await s.signIn(A), body: { currentPassword: PASSWORD, newPassword: "a-brand-new-battery" } });
+    expect(changed.status, changed.text).toBe(200);
+    expect(await live(s, cred)).toBe(401);
+    expect(await live(s, other), "another account is untouched").toBe(200);
+    expect(await live(s, token), "a personal token stays live on a password change, by design (T10)").toBe(200);
+  });
+
+  it("2. the operator password reset", async () => {
+    const s = await setup();
+    const cred = await s.doorFor(A);
+    const reset = await s.call("POST", `/api/admin/users/${A}/password`, { token: OPERATOR, body: { password: "an-operator-chosen-battery" } });
+    expect(reset.status, reset.text).toBe(200);
+    expect(await live(s, cred)).toBe(401);
+  });
+
+  it("3. a From change (the credential must not follow the account to its new address)", async () => {
+    const s = await setup();
+    const cred = await s.doorFor(A);
+    expect((await s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { from: "alice2@skyphusion.org" } })).status).toBe(200);
+    expect(await live(s, cred)).toBe(401);
+  });
+
+  it("4. disable, and it stays dead after the account is enabled again (not merely hidden while disabled)", async () => {
+    const s = await setup();
+    const cred = await s.doorFor(A);
+    expect((await s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { disabled: true } })).status).toBe(200);
+    expect(await live(s, cred)).toBe(401);
+    expect((await s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { disabled: false } })).status).toBe(200);
+    expect(await live(s, cred)).toBe(401);
+  });
+
+  it("5. delete, and a recreated account of the same name does not inherit it", async () => {
+    const s = await setup();
+    const cred = await s.doorFor(A);
+    expect((await s.call("DELETE", `/api/admin/users/${A}`, { token: OPERATOR })).status).toBe(200);
+    expect((await s.call("POST", "/api/admin/users", { token: OPERATOR, body: { username: A, password: PASSWORD } })).status).toBe(201);
+    expect(await live(s, cred)).toBe(401);
+    expect((await s.login(A, PASSWORD, "203.0.113.9")).body.ok, "control: a fresh login works").toBe(true);
+  });
+
+  it("6. the legacy rotate and the legacy delete", async () => {
+    const s = await setup();
+    const c1 = await s.doorFor(A);
+    const rot = await s.call("POST", "/api/admin/smtp-credentials", { token: OPERATOR, body: { username: A, password: "legacy-rotated-battery" } });
+    expect(rot.status, rot.text).toBeLessThan(300);
+    expect(await live(s, c1)).toBe(401);
+    const c2 = await s.doorFor(B);
+    expect((await s.call("DELETE", `/api/admin/smtp-credentials/${B}`, { token: OPERATOR })).status).toBeLessThan(300);
+    expect((await s.call("POST", "/api/admin/users", { token: OPERATOR, body: { username: B, password: PASSWORD } })).status).toBe(201);
+    expect(await live(s, c2)).toBe(401);
+  });
+});
+
+describe("T12: the lockout is the designed one (fixed clock)", () => {
+  it("five wrong passwords lock for the stated time, then the next attempt is admitted; the stated Retry-After is true", async () => {
+    const s = await setup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+      let last = 200;
+      let retry = 0;
+      for (let i = 0; i < 8 && last !== 429; i++) {
+        const res = await s.login(A, "wrong-" + i, "203.0.113.50");
+        last = res.status;
+        retry = Number(res.headers.get("retry-after"));
+      }
+      expect(last).toBe(429);
+      expect(retry).toBeGreaterThan(0);
+      expect(retry).toBeLessThanOrEqual(3600);
+      expect((await s.login(A, PASSWORD, "203.0.113.50")).status, "still locked at once").toBe(429);
+      vi.setSystemTime(new Date(Date.now() + (retry + 5) * 1000));
+      const after = await s.login(A, PASSWORD, "203.0.113.50");
+      expect(after.status, "admitted once the stated Retry-After has passed").toBe(200);
+      expect(after.body.ok).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("T12: a verifier outage and a hostile clientIp", () => {
+  it("a verifier error releases its reservation: repeated outages never lock the user out", async () => {
+    const s = await setup();
+    const real = s.env.DB.prepare.bind(s.env.DB);
+    let down = true;
+    (s.env.DB as { prepare: unknown }).prepare = (sql: string) => {
+      if (down && sql.includes("FROM smtp_credentials")) throw new Error("D1 down");
+      return real(sql);
+    };
+    for (let i = 0; i < 10; i++) {
+      try {
+        await s.login(A, PASSWORD, "203.0.113.60");
+      } catch {
+        /* an infra error surfaces as a thrown or 5xx response; either way it must not be counted */
+      }
+    }
+    down = false;
+    const ok = await s.login(A, PASSWORD, "203.0.113.60");
+    expect(ok.status, ok.text).toBe(200);
+    expect(ok.body.ok).toBe(true);
+  });
+
+  it("clientIp is validated: garbage never becomes a throttle key, a real address does", async () => {
+    const s = await setup();
+    let n = 0;
+    for (const bad of ["x".repeat(300), "not an ip\nwith newline", "203.0.113.5; DROP TABLE", "a:b:c:zz", "1"]) {
+      await s.login(`ghost${n++}@skyphusion.org`, "wrong", bad);
+    }
+    await s.login(`ghost${n++}@skyphusion.org`, "wrong", "203.0.113.77");
+    const keys = (s.raw.prepare("SELECT scope_key FROM webmail_auth_failures").all() as Json[]).map((r) => r.scope_key as string);
+    expect(keys.filter((k) => k.startsWith("i:"))).toEqual(["i:203.0.113.77"]);
+  });
+});
+
+describe("W1: a human credential never carries imap scope", () => {
+  it("not at mint, not at resolve, and the imap routes stay out of reach of a door credential and a token", async () => {
+    const s = await setup();
+    const session = await s.signIn(A);
+    for (const caps of [["imap"], ["read", "imap"], ["both"], ["admin"], ["door"]]) {
+      expect((await s.call("POST", "/api/tokens", { session, body: { label: "x", caps, password: PASSWORD } })).status, JSON.stringify(caps)).toBe(400);
+    }
+    // a hand-written row with imap caps resolves to nothing, and imap routes refuse every human credential
+    const door = await s.doorFor(A);
+    const handwritten = "pst_" + "h".repeat(40);
+    s.raw
+      .prepare("INSERT INTO credentials (id, principal_id, type, lookup, secret, caps, label, created_at, expires_at) VALUES ('crd_hw', ?, 'human_token', ?, NULL, '[\"imap\"]', 'hw', ?, ?)")
+      .run(s.principalOf(A), await sha256Hex(handwritten), new Date().toISOString(), new Date(Date.now() + 3600_000).toISOString());
+    expect((await s.call("GET", "/api/whoami", { token: handwritten })).status).toBe(401);
+    const good = ((await s.call("POST", "/api/tokens", { session, body: { label: "g", password: PASSWORD } })).body as Json).token as string;
+    for (const cred of [door, good]) {
+      for (const [method, path, body] of [
+        ["GET", "/api/imap/roles", undefined],
+        ["GET", "/api/imap/drafts?identity=" + B, undefined],
+        ["POST", "/api/imap/import", { identity: B, folder: "archive", rawMime: "AAAA" }],
+      ] as const) {
+        expect((await s.call(method, path, { token: cred, body })).status, `${method} ${path}`).toBe(403);
+      }
+    }
+  });
+});
+
+describe("audit rows for door login and logout", () => {
+  it("login writes one ok row naming the door slot and the principal; logout one naming the human; no secret in either; a bad login writes none", async () => {
+    const s = await setup();
+    await s.login(A, "wrong", "203.0.113.5");
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action LIKE 'door.%'").get() as Json).n).toBe(0);
+    const res = await s.login(A, PASSWORD, "203.0.113.5");
+    const cred = res.body.credential as string;
+    await s.call("POST", "/api/door/logout", { token: cred });
+    const rows = s.raw.prepare("SELECT action, outcome, actor_kind, actor_id, target_kind, target_id, detail FROM audit_log WHERE action LIKE 'door.%' ORDER BY id").all() as Json[];
+    expect(rows.map((r) => r.action)).toEqual(["door.login", "door.logout"]);
+    expect([rows[0].actor_kind, rows[0].actor_id, rows[0].target_id]).toEqual(["service", "svc_door", s.principalOf(A)]);
+    expect([rows[1].actor_kind, rows[1].actor_id]).toEqual(["human", s.principalOf(A)]);
+    expect(JSON.stringify(rows)).not.toContain(cred);
+    expect(JSON.stringify(rows)).not.toContain(PASSWORD);
+    expect(JSON.stringify(rows)).not.toContain("203.0.113.5");
+  });
+});
