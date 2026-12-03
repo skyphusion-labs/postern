@@ -74,7 +74,10 @@ CREATE TABLE IF NOT EXISTS messages (
   -- message already held it and this row was stored under a derived id (store.put).
   -- store.resolveThreadId prefers a trusted message for an id among the holder and
   -- these claimants.
-  claimed_id  TEXT
+  claimed_id  TEXT,
+  -- Migration 0027. The address an imported row is a private copy for (IMAP APPEND, POST
+  -- /api/imap/import). NULL on a row delivered or sent through Postern.
+  imported_by TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_from ON messages(from_addr);
@@ -83,6 +86,7 @@ CREATE INDEX IF NOT EXISTS idx_trusted ON messages(trusted, received_at);
 CREATE INDEX IF NOT EXISTS idx_thread ON messages(thread_id, date);
 CREATE INDEX IF NOT EXISTS idx_messages_mailbox ON messages(mailbox);
 CREATE INDEX IF NOT EXISTS idx_claimed_id ON messages(claimed_id) WHERE claimed_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_imported_by ON messages(imported_by) WHERE imported_by IS NOT NULL;
 
 -- Attachments: bytes stored in R2 (ATTACHMENTS bucket), metadata + key here.
 CREATE TABLE IF NOT EXISTS attachments (

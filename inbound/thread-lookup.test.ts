@@ -13,7 +13,7 @@ function countLookups(env: Env): () => number {
   const db = env.DB as unknown as { prepare: (sql: string) => unknown };
   const orig = db.prepare.bind(db);
   db.prepare = (sql: string) => {
-    if (/SELECT[\s\S]*thread_id[\s\S]*FROM messages WHERE message_id/.test(sql)) n++;
+    if (/SELECT[\s\S]*thread_id[\s\S]*FROM messages WHERE \(?message_id/.test(sql)) n++;
     return orig(sql);
   };
   return () => n;
@@ -64,7 +64,7 @@ describe("thread lookup bounds", () => {
     let bound = -1;
     db.prepare = (sql: string) => {
       const stmt = orig(sql);
-      if (!/thread_id[\s\S]*FROM messages WHERE message_id/.test(sql)) return stmt;
+      if (!/thread_id[\s\S]*FROM messages WHERE \(?message_id/.test(sql)) return stmt;
       const bind = stmt.bind.bind(stmt);
       stmt.bind = (...v: unknown[]) => { bound = v.length; return bind(...v); };
       return stmt;

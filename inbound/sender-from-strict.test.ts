@@ -111,11 +111,11 @@ describe("archive, trash and junk use the same own-copy decision as sent", () =>
         expect(r.row?.delivered_to, from).toContain(ME);
       });
     }
-    it(`${folder}: a strictly shaped own From is still an outbound copy to its recipients`, async () => {
+    it(`${folder}: a strictly shaped own From is still an outbound copy, delivered to the importer only`, async () => {
       const r = await importAs(ME, `M <${ME}>`, folder);
       expect(r.status).toBe(201);
       expect(r.row?.direction).toBe("outbound");
-      expect(r.row?.delivered_to).toContain("friend@example.com");
+      expect(r.row?.delivered_to).toBe(`,${ME},`);
     });
   }
 });

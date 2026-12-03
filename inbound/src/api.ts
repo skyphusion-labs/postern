@@ -2204,10 +2204,11 @@ async function handleImapImport(
   const toHeader = header("to").trim();
   const cc = header("cc").trim();
   const bcc = header("bcc").trim();
-  const deliveredTo = outbound
-    ? [...store.parseRecipients(toHeader), ...store.parseRecipients(cc), ...store.parseRecipients(bcc)]
-    : [identity];
-  if (outbound && deliveredTo.length === 0) {
+  // An import is a private copy of the caller's own history: it was not delivered through
+  // this instance, so it is delivered to the importer and to nobody else, whatever the
+  // folder and the From. The To, Cc and Bcc headers stay on the row for the importer's view.
+  const deliveredTo = [identity];
+  if (outbound && store.parseRecipients(`${toHeader},${cc},${bcc}`).length === 0) {
     throw new MailboxError("E_FIELD_MISSING", "outbound APPEND requires a recipient");
   }
   // The SAME normalizer the inbound seam uses (#486): an APPENDed message keeps its
@@ -2239,6 +2240,9 @@ async function handleImapImport(
     trusted: outbound,
     attachments,
     deliveredTo,
+    importedBy: identity,
+    // The parent lookup reads only what the importer may read.
+    threadScope: [identity],
     cc: cc || null,
     bcc: outbound ? bcc || null : null,
     replyTo: header("reply-to") || null,
@@ -2249,9 +2253,9 @@ async function handleImapImport(
   // already taken by a different message. Placing the pre-store id would file the wrong
   // row, or none at all.
   const mailbox = folder === "sent" ? null : folder;
-  // Estate, said out loud: this files a row this handler just created, on behalf of an
-  // operator-scoped door token, so there is no member to scope the placement to.
-  if (mailbox) await store.moveMessages(env, [result.messageId], mailbox, "estate");
+  // Scoped to the importer: the placement acts only on a row the importer may read, so an
+  // import never files a row it did not create. A repeat of an import re-files its own row.
+  if (mailbox) await store.moveMessages(env, [result.messageId], mailbox, [identity]);
   return json({ ok: true, ...result, mailbox }, result.stored ? 201 : 200);
 }
 

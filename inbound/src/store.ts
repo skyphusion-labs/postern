@@ -361,6 +361,10 @@ export interface StoreInput {
    *  to the provider's Message-ID when the transport replaced ours (Cloudflare Email Sending
    *  sets its own), so a reply that quotes the id the recipient saw threads to it. */
   claimedId?: string | null;
+  /** Set only by an import (IMAP APPEND, POST /api/imap/import): the address the row is a
+   *  private copy for, stored as imported_by. An imported row never merges into a row it did
+   *  not create, a real delivery never merges into it, and estate thread lookups skip it. */
+  importedBy?: string;
   // --- M8 envelope fidelity v2 (#189) ---
   /** Bare lower-cased recipients this message was DELIVERED to. Inbound: the one
    *  envelope recipient per delivery (merged into the existing row on a dedup hit,
@@ -448,12 +452,14 @@ async function resolveThreadId(
   if (ids.length === 0) return messageId;
   const marks = ids.map(() => "?").join(", ");
   type Row = { id: number; message_id: string; claimed_id: string | null; thread_id: string | null; trusted: number | null };
+  // An imported row is a private copy for its importer. A whole-store lookup (real inbound
+  // mail has no caller to scope to) skips it, so it is never the parent of mail that reaches
+  // another user. A scoped lookup reads it only where the scope may read it (access.sql).
+  const where = [`(message_id IN (${marks}) OR claimed_id IN (${marks}))`];
+  if (access.sql) where.push(access.sql);
+  if (scope === "estate") where.push("imported_by IS NULL");
   const { results } = await db
-    .prepare(
-      access.sql
-        ? `SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE (message_id IN (${marks}) OR claimed_id IN (${marks})) AND ${access.sql}`
-        : `SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE message_id IN (${marks}) OR claimed_id IN (${marks})`,
-    )
+    .prepare(`SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE ${where.join(" AND ")}`)
     .bind(...ids, ...ids, ...access.binds)
     .all<Row>();
   const wanted = new Set(ids);
@@ -575,8 +581,10 @@ function sameMessageSql(alias: string): string {
  *  DETERMINISTIC: a retry of that same delivery resolves to the same row instead of
  *  minting a new one on every attempt. */
 async function forkedMessageId(input: StoreInput): Promise<string> {
+  // An import adds its importer, so two users importing the same message get two rows.
   return await sha256hex(
-    `${input.messageId}\u0000${input.from}\u0000${input.subject}\u0000${input.bodyText}`,
+    `${input.messageId}\u0000${input.from}\u0000${input.subject}\u0000${input.bodyText}` +
+      (input.importedBy ? `\u0000${input.importedBy}` : ""),
   );
 }
 
@@ -657,12 +665,13 @@ async function putRow(
        (message_id, from_addr, to_addr, subject, date, in_reply_to,
         body_text, body_html, spf, dkim, dmarc, trusted, received_at, direction, thread_id,
         delivered_to, cc_addr, bcc_addr, sender_addr, reply_to_addr, wire_size,
-        projected_size, projection_version, seen, claimed_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        projected_size, projection_version, seen, claimed_id, imported_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(message_id) DO UPDATE SET
        delivered_to = COALESCE(messages.delivered_to, ',' || messages.to_addr || ',') || ? || ','
        WHERE ${mergeGuard.sql}
          AND ${sameMessageSql("messages")}
+         AND COALESCE(messages.imported_by, '') = ?
      RETURNING thread_id, (delivered_to = ?) AS is_fresh`,
   )
     .bind(
@@ -695,11 +704,13 @@ async function putRow(
       // seen, so a redelivery to a new recipient keeps the row's current read state.
       input.direction === "outbound" ? 1 : 0,
       claimedId,
+      input.importedBy ?? null,
       mergeRcpt,
       ...mergeGuard.binds,
       input.from,
       input.subject,
       input.bodyText,
+      input.importedBy ?? "",
       deliveredSet,
     )
     .all<{ thread_id: string | null; is_fresh: number }>();
@@ -725,9 +736,10 @@ async function putRow(
           SET delivered_to = COALESCE(delivered_to, ',' || to_addr || ',') || ? || ','
         WHERE message_id = ?
           AND ${guard.sql}
-          AND ${sameMessageSql("")}`,
+          AND ${sameMessageSql("")}
+          AND COALESCE(imported_by, '') = ?`,
     )
-      .bind(extra, input.messageId, ...guard.binds, input.from, input.subject, input.bodyText)
+      .bind(extra, input.messageId, ...guard.binds, input.from, input.subject, input.bodyText, input.importedBy ?? "")
       .run();
   }
 
@@ -745,16 +757,21 @@ async function putRow(
     //
     // This read runs only on a conflict, never on the fresh-insert path.
     const existing = await env.DB.prepare(
-      "SELECT thread_id, from_addr, subject, body_text FROM messages WHERE message_id = ? LIMIT 1",
+      "SELECT thread_id, from_addr, subject, body_text, imported_by FROM messages WHERE message_id = ? LIMIT 1",
     )
       .bind(input.messageId)
       .first<{
+        imported_by: string | null;
         thread_id: string | null;
         from_addr: string | null;
         subject: string | null;
         body_text: string | null;
       }>();
-    if (existing && !sameMessageAs(existing, input)) {
+    // A row this call did not create is never joined: an import meets a row of another
+    // origin (a delivered message, or another user's import), and a real delivery meets an
+    // imported row. Either way this call stores its own row under its own derived id.
+    const foreign = existing !== null && (existing.imported_by ?? "") !== (input.importedBy ?? "");
+    if (existing && (foreign || !sameMessageAs(existing, input))) {
       if (forked) {
         // The DERIVED id collided too, and again with different content. That id is a
         // sha256 over the message identifier plus the content, so there is no ordinary
@@ -788,7 +805,7 @@ async function putRow(
 
   // Same-domain outbound (#350): seed per-recipient unread overrides so the
   // recipient new-mail lens surfaces it while the sender Sent view stays seen.
-  if (input.direction === "outbound") {
+  if (input.direction === "outbound" && !input.importedBy) {
     await seedSameDomainSeen(env, input.messageId, input.from, deliveredList);
   }
 
