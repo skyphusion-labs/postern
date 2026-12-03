@@ -89,7 +89,7 @@ class _DoorTest(twisted_unittest.TestCase):
             token_scopes={"tok": "both", IMAP_TOKEN: "imap"},
         )
         self.cfg = Config(
-            api_url="https://x", auth_mode="token", api_timeout=5.0,
+            api_url="https://x", auth_mode="native", service_token="tok", api_timeout=5.0,
             imap_poll_seconds=0, service_imap_token=IMAP_TOKEN,
         )
         self.factory, self._restore = _patched_factory(self.cfg, self.transport)
