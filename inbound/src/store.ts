@@ -584,11 +584,30 @@ function sameMessageSql(alias: string): string {
  *  minting a new one on every attempt. */
 async function forkedMessageId(input: StoreInput): Promise<string> {
   // An import adds its importer, so two users importing the same message get two rows.
+  // This derivation is FROZEN (#1005 B1): imports already stored sit under it, and a repeat
+  // import must still find its row.
   return await sha256hex(
     `${input.messageId}\u0000${input.from}\u0000${input.subject}\u0000${input.bodyText}` +
       (input.importedBy ? `\u0000${input.importedBy}` : ""),
   );
 }
+
+/** The id an import is retried under when an earlier derivation is held by a row of another
+ *  origin (#1005). Domain-separated (#1005 B2): a fixed label, the counter, then the FIRST
+ *  derived id, each a fixed shape, so no message body can imitate it. The first id is a
+ *  64-char hex digest, and the counter is decimal digits ended by a NUL. */
+export async function importRetryId(firstId: string, attempt: number): Promise<string> {
+  return await sha256hex(`postern-import-id-retry-v1\u0000${attempt}\u0000${firstId}`);
+}
+
+/** The derived id was held by a row this call does not own. A distinct class so `put` can
+ *  re-derive an IMPORT's id; any other caller still sees a plain Error. */
+class DerivedIdHeld extends Error {}
+
+/** Derivations an import may try before it fails loudly (#1005 B3): the original id plus
+ *  seven retries. Each attempt keeps putRow's own test, which accepts a held id only when
+ *  the row is this importer's and the same message. */
+export const IMPORT_ID_ATTEMPTS = 8;
 
 export async function put(env: Env, input: StoreInput, ctx: ExecutionContext): Promise<PutResult> {
   if (input.importedBy) {
@@ -596,7 +615,19 @@ export async function put(env: Env, input: StoreInput, ctx: ExecutionContext): P
     // importer is part of the hash) with the header id kept as claimed_id, so an importer
     // chooses no stored message_id and a real delivery always gets the header id or its
     // normal fork. A repeat of the same import derives the same id and is a no-op.
-    return await putRow(env, { ...input, messageId: await forkedMessageId(input) }, ctx, true, input.messageId);
+    //
+    // The derived id can be held by a row of another origin (#1005). Re-derive with a
+    // counter in the hash, a fixed small number of times. The walk is deterministic, so a
+    // repeat import passes the same held ids, reaches the row it stored, and is a no-op.
+    const firstId = await forkedMessageId(input);
+    for (let attempt = 0; attempt < IMPORT_ID_ATTEMPTS; attempt++) {
+      try {
+        const id = attempt === 0 ? firstId : await importRetryId(firstId, attempt);
+        return await putRow(env, { ...input, messageId: id }, ctx, true, input.messageId);
+      } catch (err) {
+        if (!(err instanceof DerivedIdHeld) || attempt === IMPORT_ID_ATTEMPTS - 1) throw err;
+      }
+    }
   }
   return await putRow(env, input, ctx, false, input.claimedId ?? null);
 }
@@ -807,7 +838,7 @@ async function putRow(
         // sha256 over the message identifier plus the content, so there is no ordinary
         // route to this state. Fail loudly -- the transport retries and an operator sees
         // it -- rather than drop the message or widen a delivered_to to place it.
-        throw new Error("store: message identity could not be resolved without a collision");
+        throw new DerivedIdHeld("store: message identity could not be resolved without a collision");
       }
       return await putRow(env, { ...input, messageId: await forkedMessageId(input) }, ctx, true, input.messageId);
     }
