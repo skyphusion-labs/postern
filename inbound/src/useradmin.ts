@@ -25,7 +25,7 @@ import {
 } from "./smtpcreds";
 import { endUserSessions } from "./session";
 import { revokeTokensOf } from "./humantokens";
-import { auditStatement } from "./adminkit";
+import { auditStatement, OPERATOR_ACTOR } from "./adminkit";
 import { allowedFromDomain } from "./fromdomain";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
 
@@ -287,8 +287,15 @@ async function revokeUserTokens(env: Env, username: string): Promise<Response> {
     .first<{ principal_id: string }>();
   if (!principal) throw notFound();
   const at = now();
-  const revoked = await revokeTokensOf(env, principal.principal_id, at);
-  await auditStatement(env, at, { action: "user.revoke_tokens", targetKind: "user", targetId: username, outcome: "ok", detail: { revoked } }).run();
+  // The revoke and its audit row are one batch: the revoke never lands without the row.
+  const results = await env.DB.batch([
+    env.DB.prepare("UPDATE credentials SET revoked_at = ? WHERE principal_id = ? AND type = 'human_token' AND revoked_at IS NULL").bind(at, principal.principal_id),
+    env.DB.prepare(
+      "INSERT INTO audit_log (at, actor_kind, actor_id, action, target_kind, target_id, outcome, detail) " +
+        "SELECT ?, ?, ?, 'user.revoke_tokens', 'user', ?, 'ok', json_object('revoked', changes())",
+    ).bind(at, OPERATOR_ACTOR.kind, OPERATOR_ACTOR.id, username),
+  ]);
+  const revoked = results[0]?.meta?.changes ?? 0;
   return json({ ok: true, username, revoked });
 }
 

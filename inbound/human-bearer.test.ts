@@ -388,3 +388,112 @@ describe("D1: a human token honours a human-only thread; the cookie and the door
     expect((await s.call("GET", `/api/messages/${A_MSG}`, { token: door })).status).toBe(200);
   });
 });
+
+// ---------------------------------------------------------------------------------------
+// #1018: the test and parity follow-ups from the #1015 review.
+
+describe("T15 (through the route): a send record belongs to ONE credential", () => {
+  it("the sending token reads it; another account's token and the same account's other token get the missing-id body", async () => {
+    const s = await setup();
+    const t1 = (await s.mint(A)).value;
+    const t2 = (await s.mint(A)).value;
+    const bTok = (await s.mint(B)).value;
+    const sent = await s.call("POST", "/api/send", { token: t1, body: { to: "someone@example.net", subject: "hello", text: "body", idempotencyKey: "k-t15" } });
+    expect(sent.status, sent.text).toBeLessThan(300);
+    const sendId = sent.body.sendId as string;
+    expect(sendId).toBeTruthy();
+    const missing = await s.call("GET", "/api/sends/snd_does_not_exist", { token: bTok });
+    expect((await s.call("GET", `/api/sends/${sendId}`, { token: t1 })).status, "the owner").toBe(200);
+    const other = await s.call("GET", `/api/sends/${sendId}`, { token: bTok });
+    expect(other.status).toBe(404);
+    expect(other.text, "another account: the same body as a missing id").toBe(missing.text);
+    const sibling = await s.call("GET", `/api/sends/${sendId}`, { token: t2 });
+    expect(sibling.status, "the same account's OTHER token is a different owner").toBe(404);
+    expect(sibling.text).toBe(missing.text);
+  });
+});
+
+describe("T5: each layer of the resolver join stands on its own", () => {
+  it("a disabled PRINCIPAL with the account row still enabled is 401, and re-enabling restores it", async () => {
+    const s = await setup();
+    const { value } = await s.mint(A);
+    expect((await s.call("GET", "/api/whoami", { token: value })).status).toBe(200);
+    s.raw.prepare("UPDATE principals SET disabled_at = ? WHERE id = ?").run(new Date().toISOString(), s.principalOf(A));
+    expect((s.raw.prepare("SELECT disabled FROM smtp_credentials WHERE username = ?").get(A) as Json).disabled, "the account row is still enabled").toBe(0);
+    expect((await s.call("GET", "/api/whoami", { token: value })).status).toBe(401);
+    s.raw.prepare("UPDATE principals SET disabled_at = NULL WHERE id = ?").run(s.principalOf(A));
+    expect((await s.call("GET", "/api/whoami", { token: value })).status).toBe(200);
+  });
+
+  it("a revoked PASSWORD credential with the account row present is 401", async () => {
+    const s = await setup();
+    const { value } = await s.mint(A);
+    expect((await s.call("GET", "/api/whoami", { token: value })).status).toBe(200);
+    s.raw.prepare("UPDATE credentials SET revoked_at = ? WHERE type = 'password' AND lookup = ?").run(new Date().toISOString(), A);
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM smtp_credentials WHERE username = ? AND disabled = 0").get(A) as Json).n, "the account row is present and enabled").toBe(1);
+    expect((await s.call("GET", "/api/whoami", { token: value })).status).toBe(401);
+  });
+});
+
+describe("row 12: the role rail on /api/folders is the member's own, for every human credential", () => {
+  it("a member's token and door credential see the same queues as the member's cookie; a non-member sees none", async () => {
+    const s = await setup({ POSTERN_VIEWER_ROLES: `support@skyphusion.org=${A}+${B}` });
+    await putInbound(s.env, s.ctx, { id: "q-1@example.com", from: "x@example.com", to: "support@skyphusion.org", subject: "queue mail" });
+    const cookie = await s.call("GET", "/api/folders", { session: await s.signIn(A) });
+    const token = await s.call("GET", "/api/folders", { token: (await s.mint(A)).value });
+    const door = await s.call("GET", "/api/folders", { token: (await s.mint(A, { type: "door" })).value });
+    expect(cookie.status).toBe(200);
+    expect(JSON.stringify(cookie.body.identityScope), "the queue is on the rail at all").toContain("support@skyphusion.org");
+    for (const r of [token, door]) {
+      expect(r.status).toBe(200);
+      expect(r.body.identityScope).toEqual(cookie.body.identityScope);
+      expect(r.body.folders).toEqual(cookie.body.folders);
+    }
+    // a non-member sees no queue
+    s.raw.prepare("UPDATE smtp_credentials SET from_addr = ? WHERE username = ?").run("carol@skyphusion.org", B);
+    const carol = await s.call("GET", "/api/folders", { token: (await s.mint(B)).value });
+    expect(JSON.stringify(carol.body)).not.toContain("support@skyphusion.org");
+  });
+});
+
+describe("row 20: a token finds its own import by header id while any human-only mark exists", () => {
+  const mime = ["From: x@example.com", `To: ${A}`, "Subject: my import", "Message-ID: <imp-1@example.com>", "Date: Sat, 18 Jul 2026 00:00:00 +0000", "Content-Type: text/plain; charset=utf-8", "", "imported body"].join("\r\n");
+
+  it("found by header id and by stored id with an unrelated mark present; hidden on both once its own thread is marked; the cookie still sees it", async () => {
+    const s = await setup({ POSTERN_API_TOKEN_IMAP: "imap-slot" });
+    const token = (await s.mint(A)).value;
+    const owner = await s.signIn(A);
+    const imp = await s.call("POST", "/api/imap/import", { token: "imap-slot", body: { identity: A, folder: "archive", rawMime: btoa(mime) } });
+    expect(imp.status, imp.text).toBeLessThan(300);
+    const stored = (s.raw.prepare("SELECT message_id, COALESCE(thread_id, message_id) AS t FROM messages WHERE imported_by = ?").get(A) as Json);
+    expect(stored.message_id).not.toBe("imp-1@example.com"); // the derived id: the header id is only a claim
+    expect((await s.call("GET", "/api/messages/imp-1@example.com", { token })).status, "no mark yet").toBe(200);
+
+    // any mark anywhere turns the guard on for a personal token: mark the OTHER thread
+    const otherThread = (s.raw.prepare("SELECT COALESCE(thread_id, message_id) AS t FROM messages WHERE message_id = ?").get(A_MSG) as Json).t as string;
+    expect((await s.call("POST", "/api/delegations/mine/exclusions", { session: owner, body: { threadId: otherThread } })).status).toBeLessThan(300);
+    expect((await s.call("GET", "/api/messages/imp-1@example.com", { token })).status, "the import is found by header id with a mark elsewhere").toBe(200);
+    expect((await s.call("GET", `/api/messages/${encodeURIComponent(stored.message_id as string)}`, { token })).status).toBe(200);
+
+    // now mark the import's own thread: hidden on both, like any other marked mail
+    expect((await s.call("POST", "/api/delegations/mine/exclusions", { session: owner, body: { threadId: stored.t } })).status).toBeLessThan(300);
+    expect((await s.call("GET", "/api/messages/imp-1@example.com", { token })).status).toBe(404);
+    expect((await s.call("GET", `/api/messages/${encodeURIComponent(stored.message_id as string)}`, { token })).status).toBe(404);
+    expect((await s.call("GET", "/api/messages/imp-1@example.com", { session: owner })).status, "the human in the browser still sees it").toBe(200);
+  });
+});
+
+describe("T10: the change-password response says how many tokens stay live", () => {
+  it("counts the account's own live tokens, not expired, revoked or another account's", async () => {
+    const s = await setup();
+    await s.mint(A);
+    await s.mint(A);
+    await s.mint(A, { expiresAt: new Date(Date.now() - 1000).toISOString() });
+    const gone = await s.mint(A);
+    s.raw.prepare("UPDATE credentials SET revoked_at = ? WHERE id = ?").run(new Date().toISOString(), gone.id);
+    await s.mint(B);
+    const res = await s.call("POST", "/api/session/password", { session: await s.signIn(A), body: { currentPassword: PASSWORD, newPassword: "a-brand-new-battery" } });
+    expect(res.status, res.text).toBe(200);
+    expect(res.body.tokensLive).toBe(2);
+  });
+});
