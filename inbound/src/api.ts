@@ -1481,6 +1481,10 @@ function agentEstateRead(env: Env, resolution: AuthResolution): boolean {
   if (resolution.viaSession) return false;
   // No bound identity is a static token, already estate by construction.
   if (!resolution.identity) return false;
+  // #987: an identity carrying the own-address-only flag never reads the estate, whatever
+  // the operator flag says. This is the ONE place the estate read is decided, so the flag
+  // narrows every read path at once (list, search, get, thread, folders, whoami).
+  if (resolution.identity.ownRead) return false;
   // #740 S2 (Conrad's Q1 ruling): the estate read is now an operator flag. UNSET is
   // estate, so an upgrade changes nothing; "granted" (or any unknown value, fail closed)
   // sends the agent down the bound-member path below #718, widened only by its grants.

@@ -13,6 +13,7 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- **Per-identity own-address read (#987).** A runtime agent identity minted with `ownRead: true`, or a registry entry carrying `"ownRead": true`, reads only its own address (plus its role queues) even under an unset or `estate` `AGENT_READ_SCOPE`. Additive: the default and the operator flag are unchanged; it fails closed on an unknown registry value. Used by the inbound canary reader. Stored as one extra string in the existing `scopes` column (no migration); a worker older than this change ignores it.
 - **Security (deps).** `inbound` forces `ws` to `^8.23.0` with an npm override (GHSA-37g9-w4hg-h9qr; miniflare pins 8.21.0). `mcp` moves `cross-spawn` to 7.1.2 (GHSA-ghv9-86vm-4v8m). Both were dev-toolchain only (#984).
 
 ## v1.18.0
