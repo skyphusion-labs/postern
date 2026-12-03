@@ -232,4 +232,17 @@ describe("semantic search adds keyword hits for mail the index has not processed
     expect(p.complete).toBe(false);
     expect(p.degraded).toMatch(/keyword pass/);
   });
+
+  // The SQL half of the guard (REV2): 51 marked fresh matches must not push the cap, so the
+  // guarded agent reads [] AND complete=true. With only the SQL guard removed the cap counts
+  // the hidden rows (the hydrate gate still hides them) and complete turns false.
+  it("51 marked fresh matches: a guarded agent reads an empty, complete page", async () => {
+    const s = await setup();
+    for (let i = 0; i < 51; i++) await s.put(`m${i}@x`, ALICE, "Zebra migration plan", `the zebra migration plan ${i}`);
+    for (const r of s.raw.prepare("SELECT message_id, thread_id FROM messages").all() as Array<{ message_id: string; thread_id: string | null }>)
+      s.raw.prepare("INSERT INTO delegation_exclusions (id, thread_id, address, created_by, created_at) VALUES (?, ?, ?, 'p', '2026-01-01T00:00:00.000Z')").run(`x-${r.message_id}`, r.thread_id ?? r.message_id, ALICE);
+    s.v.processNone();
+    const p = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 10, agentGuard: { agent: "agent-x", held: [] } });
+    expect([p.items.length, p.complete]).toEqual([0, true]);
+  });
 });
