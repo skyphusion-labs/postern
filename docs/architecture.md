@@ -148,6 +148,7 @@ flowchart TD
 
 - [CONTRACT.md](CONTRACT.md) -- data model, ingest/dispatch shapes, envelope v2
 - [AUTH-CONTRACT.md](AUTH-CONTRACT.md) -- API vs transport tokens, submission auth
+- [ONE-PASSWORD.md](ONE-PASSWORD.md) -- one password for webmail and IMAP, personal API tokens, the door slot, upgrade notes
 - [SEND-IDENTITIES.md](SEND-IDENTITIES.md) -- per-identity send registry
 - [INTEGRATION.md](INTEGRATION.md) -- RPC binding + REST examples
 - [DEPLOY.md](../DEPLOY.md) -- clean-install quickstart

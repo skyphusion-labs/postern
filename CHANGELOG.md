@@ -13,6 +13,8 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- One password for webmail and IMAP, personal API tokens, and the `door` slot for the IMAP door (#1008). See `docs/ONE-PASSWORD.md` for the guide and the upgrade notes (token and fixed door modes now refuse a door-held service token).
+
 ## v1.21.0
 
 MINOR (2026-12-03). An imported message is a private copy of the importer's own history: it is
