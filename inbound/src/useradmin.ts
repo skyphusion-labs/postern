@@ -289,7 +289,8 @@ export async function handleCredentialUpsert(request: Request, env: Env): Promis
     const body = await readBody(request);
     const username = normalizeUsername(optString(body, "username") ?? "");
     if (!username) throw new AdminError(400, "E_FIELD_MISSING", "username is required", "username");
-    const fromAddr = validFrom(env, optString(body, "from")?.trim() || username);
+    const namedFrom = optString(body, "from")?.trim() || undefined;
+    const fromAddr = validFrom(env, namedFrom || username);
     const password = optString(body, "password");
     const secret = optString(body, "secret");
     if (password !== undefined && secret !== undefined && password !== secret) {
@@ -301,9 +302,12 @@ export async function handleCredentialUpsert(request: Request, env: Env): Promis
     }
     if (!chosen) chosen = generateSecret();
     const before = await lookup(env, username);
-    await upsert(env, username, fromAddr, await hashSecret(chosen, env), now());
+    await upsert(env, username, fromAddr, await hashSecret(chosen, env), now(), namedFrom !== undefined);
     if (before) await endUserSessions(env, username, before.fromAddr);
-    return json({ ok: true, username, from: fromAddr, secret: chosen });
+    // The stored state, not the request: a rotation that names no From keeps the stored one
+    // and keeps the disabled flag, and the response says so (#1003).
+    const after = await lookup(env, username);
+    return json({ ok: true, username, from: after?.fromAddr ?? fromAddr, disabled: after?.disabled ?? false, secret: chosen });
   } catch (err) {
     if (err instanceof AdminError) return fail(err);
     throw err;
