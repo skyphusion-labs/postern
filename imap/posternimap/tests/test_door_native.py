@@ -1,0 +1,483 @@
+"""IMAP door, native mode with the door slot (#1008 part 4).
+
+The IMAP login is the SAME password login webmail uses. The door holds one secret, the
+`door` slot (POSTERN_API_TOKEN_DOOR), and exchanges (username, password, client address) at
+POST /api/door/login for a short-lived door credential. From then on it acts with that
+credential and nothing else:
+
+  * config: the slot is native-only and excludes every other door-held secret;
+  * auth: a bad login, a lockout (429) and an infra fault are told apart; the identity and the
+    credential come from the Worker, never from the IMAP username;
+  * wiring: a real login through build_portal against a stub Worker, and a real logout;
+  * account: drafts and import use the bound routes and assert no identity; no service token is
+    ever presented; role queues are the Worker's answer for the credential;
+  * T8: a 401 from the Worker ends the connection with a BYE.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import http.server
+import unittest
+import urllib.request
+
+from posternimap.auth import AuthBackendError, AuthError, DoorLogin, NativeDoorVerifier, resolve_token
+from posternimap.client import PosternAuthError, PosternClient
+from posternimap.config import Config, ConfigError
+
+try:
+    from twisted.cred.credentials import UsernamePassword
+    from twisted.cred.error import UnauthorizedLogin
+    from twisted.internet import task
+    from twisted.mail import imap4
+    from twisted.test.proto_helpers import StringTransport
+    from twisted.trial import unittest as trial_unittest
+
+    from posternimap.account import PosternAccount
+    from posternimap.server import PosternIMAP4Server
+
+    HAVE_TWISTED = True
+except ImportError:  # pragma: no cover
+    HAVE_TWISTED = False
+
+SLOT = "slot-door-secret"
+OWN = "a@example.com"
+LABEL = "someone-else@example.com"  # the IMAP username: free text, never an identity
+CRED = "psd_" + "c" * 40
+PASSWORD = "correct horse battery"
+SERVICE_NAMES = ("POSTERN_API_TOKEN", "POSTERN_API_TOKEN_IMAP", "POSTERN_API_TOKEN_DELETE", "POSTERN_TRANSPORT_TOKEN")
+
+
+def _cfg(**over) -> Config:
+    env = {"POSTERN_API_URL": "https://x", "POSTERN_IMAP_AUTH_MODE": "native", "POSTERN_API_TOKEN_DOOR": SLOT}
+    env.update(over)
+    return Config.from_env({k: v for k, v in env.items() if v is not None})
+
+
+class ConfigTest(unittest.TestCase):
+    def test_the_door_slot_alone_is_a_complete_native_config(self):
+        cfg = _cfg()
+        self.assertTrue(cfg.door_login)
+        self.assertEqual(cfg.door_token, SLOT)
+
+    def test_every_other_door_held_secret_is_refused_beside_it(self):
+        for name in SERVICE_NAMES:
+            with self.subTest(name=name):
+                with self.assertRaises(ConfigError) as ctx:
+                    _cfg(**{name: "x"})
+                self.assertIn(name, str(ctx.exception))
+
+    def test_the_slot_is_native_only(self):
+        for mode in ("token", "ldap", "system"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ConfigError):
+                    _cfg(POSTERN_IMAP_AUTH_MODE=mode)
+
+    def test_control_native_without_the_slot_is_unchanged(self):
+        cfg = _cfg(POSTERN_API_TOKEN_DOOR=None, POSTERN_API_TOKEN="svc", POSTERN_TRANSPORT_TOKEN="tr")
+        self.assertFalse(cfg.door_login)
+        with self.assertRaises(ConfigError):  # still demands its own secrets
+            _cfg(POSTERN_API_TOKEN_DOOR=None)
+
+
+class ResolveTest(unittest.TestCase):
+    def _login(self, result, seen=None):
+        def fn(username, password, client_ip):
+            if seen is not None:
+                seen.append((username, password, client_ip))
+            return result
+
+        return fn
+
+    def test_identity_and_credential_are_the_workers_not_the_label(self):
+        seen: list = []
+        ident = resolve_token(
+            _cfg(), LABEL, PASSWORD, client_ip="203.0.113.9", door_login=self._login(DoorLogin(OWN, CRED), seen)
+        )
+        self.assertEqual((ident.identity, ident.token), (OWN, CRED))
+        self.assertNotEqual(ident.identity, LABEL)
+        self.assertEqual(seen, [(LABEL, PASSWORD, "203.0.113.9")])
+
+    def test_a_bad_login_is_an_auth_error_and_an_empty_password_never_reaches_the_worker(self):
+        with self.assertRaises(AuthError):
+            resolve_token(_cfg(), LABEL, PASSWORD, door_login=self._login(None))
+        seen: list = []
+        with self.assertRaises(AuthError):
+            resolve_token(_cfg(), LABEL, "", door_login=self._login(DoorLogin(OWN, CRED), seen))
+        self.assertEqual(seen, [])
+
+
+class _FakeTransport:
+    def __init__(self, status, body):
+        self.status, self.body, self.requests = status, body, []
+
+    def __call__(self, req):
+        self.requests.append(req)
+        raw = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
+        return self.status, raw
+
+
+OK_BODY = {"ok": True, "credential": CRED, "identity": {"from": "A@Example.com"}, "expiresIn": 1800}
+
+
+class VerifierTest(unittest.TestCase):
+    def _v(self, status, body):
+        t = _FakeTransport(status, body)
+        return NativeDoorVerifier(_cfg(), transport=t), t
+
+    def test_a_good_login_returns_the_normalised_address_and_the_credential(self):
+        v, t = self._v(200, OK_BODY)
+        self.assertEqual(v(LABEL, PASSWORD, "203.0.113.9"), DoorLogin(OWN, CRED))
+        req = t.requests[0]
+        self.assertEqual(req.full_url, "https://x/api/door/login")
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {SLOT}")
+        self.assertEqual(json.loads(req.data), {"username": LABEL, "password": PASSWORD, "clientIp": "203.0.113.9"})
+
+    def test_no_client_ip_means_the_field_is_absent(self):
+        v, t = self._v(200, OK_BODY)
+        v(LABEL, PASSWORD, None)
+        self.assertNotIn("clientIp", json.loads(t.requests[0].data))
+
+    def test_bad_login_and_lockout_are_both_a_plain_failure(self):
+        self.assertIsNone(self._v(200, {"ok": False})[0](LABEL, PASSWORD, None))
+        self.assertIsNone(self._v(429, {"ok": False})[0](LABEL, PASSWORD, None))
+
+    def test_infra_faults_are_backend_faults_not_failed_logins(self):
+        for status in (401, 403, 500, 503):
+            with self.subTest(status=status):
+                with self.assertRaises(AuthBackendError):
+                    self._v(status, {})[0](LABEL, PASSWORD, None)
+        with self.assertRaises(AuthBackendError):
+            self._v(200, b"not json")[0](LABEL, PASSWORD, None)
+
+    def test_an_ok_answer_without_a_credential_or_address_is_refused(self):
+        for body in ({"ok": True}, {"ok": True, "credential": CRED}, {"ok": True, "identity": {"from": OWN}}):
+            with self.subTest(body=body):
+                with self.assertRaises(AuthBackendError):
+                    self._v(200, body)[0](LABEL, PASSWORD, None)
+
+    def test_empty_credentials_never_leave_the_process(self):
+        v, t = self._v(200, OK_BODY)
+        self.assertIsNone(v("", PASSWORD, None))
+        self.assertIsNone(v(LABEL, "", None))
+        self.assertEqual(t.requests, [])
+
+    def test_logout_presents_the_credential_and_nothing_else(self):
+        v, t = self._v(200, {"ok": True})
+        v.logout(CRED)
+        req = t.requests[0]
+        self.assertEqual((req.full_url, req.get_header("Authorization")), ("https://x/api/door/logout", f"Bearer {CRED}"))
+
+
+class ClientTest(unittest.TestCase):
+    def _client(self, status, bound=True, hook=None):
+        t = _FakeTransport(status, {"ok": True, "drafts": [], "draft": {"id": "d1", "uid": 1, "identity": OWN, "to": "", "subject": "s"}})
+        return PosternClient("https://x", CRED, transport=t, bound=bound, on_unauthorized=hook), t
+
+    def test_bound_routes_assert_no_identity(self):
+        c, t = self._client(200)
+        c.list_imap_drafts(OWN)
+        c.get_imap_draft(OWN, "d1")
+        c.create_imap_draft(OWN, {"subject": "s"})
+        c.update_imap_draft(OWN, "d1", {"subject": "s"}, updated_at="2030-01-01T00:00:00Z")
+        c.delete_imap_draft(OWN, "d1")
+        c.import_message(OWN, "archive", b"From: a@b\r\n\r\nx")
+        seen = [(r.get_method(), r.full_url.replace("https://x", "")) for r in t.requests]
+        self.assertEqual(
+            seen,
+            [
+                ("GET", "/api/drafts"),
+                ("GET", "/api/drafts/d1"),
+                ("POST", "/api/drafts"),
+                ("PUT", "/api/drafts/d1"),
+                ("DELETE", "/api/drafts/d1"),
+                ("POST", "/api/import"),
+            ],
+        )
+        for r in t.requests:
+            self.assertNotIn("identity", r.full_url)
+            self.assertNotIn("identity", (r.data or b"").decode())
+
+    def test_control_an_unbound_client_still_asserts_the_identity_on_the_imap_seam(self):
+        c, t = self._client(200, bound=False)
+        c.list_imap_drafts(OWN)
+        c.create_imap_draft(OWN, {"subject": "s"})
+        c.import_message(OWN, "archive", b"x")
+        self.assertIn("/api/imap/drafts?identity=", t.requests[0].full_url)
+        self.assertIn(b"identity", t.requests[1].data)
+        self.assertEqual(t.requests[2].full_url, "https://x/api/imap/import")
+
+    def test_a_401_calls_the_hook_once_per_answer_and_other_statuses_never(self):
+        calls: list = []
+        c, _ = self._client(401, hook=lambda: calls.append(1))
+        with self.assertRaises(PosternAuthError):
+            c.list_imap_drafts(OWN)
+        self.assertEqual(calls, [1])
+        ok_calls: list = []
+        c2, _ = self._client(200, hook=lambda: ok_calls.append(1))
+        c2.list_imap_drafts(OWN)
+        self.assertEqual(ok_calls, [])
+
+    def test_a_broken_hook_never_changes_what_the_caller_sees(self):
+        def boom():
+            raise RuntimeError("hook")
+
+        c, _ = self._client(401, hook=boom)
+        with self.assertRaises(PosternAuthError):
+            c.list_imap_drafts(OWN)
+
+
+# --- a stub Worker for the wiring tests --------------------------------------------------------
+
+
+class _StubWorker:
+    def __init__(self, role_queues=("support@example.com",)):
+        self.passwords = {LABEL: PASSWORD}
+        self.live = {CRED}
+        self.role_queues = list(role_queues)
+        self.seen: list[tuple[str, str, str, dict]] = []  # method, path, bearer, body
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _body(self):
+                n = int(self.headers.get("content-length") or 0)
+                return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+            def _answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _handle(self, method):
+                bearer = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+                path = self.path.split("?")[0]
+                body = self._body()
+                outer.seen.append((method, path, bearer, body))
+                if path == "/api/door/login":
+                    if bearer != SLOT:
+                        return self._answer(401, {"ok": False})
+                    if outer.passwords.get(body.get("username")) != body.get("password"):
+                        return self._answer(200, {"ok": False})
+                    return self._answer(200, {"ok": True, "credential": CRED, "identity": {"from": OWN}, "expiresIn": 1800})
+                if bearer not in outer.live:
+                    return self._answer(401, {"ok": False})
+                if path == "/api/door/logout":
+                    outer.live.discard(bearer)
+                    return self._answer(200, {"ok": True})
+                if path == "/api/whoami":
+                    return self._answer(200, {"ok": True, "identity": OWN, "roleQueues": outer.role_queues})
+                if path.startswith("/api/drafts"):
+                    return self._answer(201 if method == "POST" else 200, {"ok": True, "drafts": [], "id": "d1", "draft": {"id": "d1", "uid": 1, "identity": OWN, "to": "", "subject": "s", "updatedAt": "t"}})
+                if path == "/api/import":
+                    return self._answer(201, {"ok": True})
+                return self._answer(200, {"ok": True, "items": [], "messages": [], "folders": []})
+
+            def do_GET(self):
+                self._handle("GET")
+
+            def do_POST(self):
+                self._handle("POST")
+
+            def do_PUT(self):
+                self._handle("PUT")
+
+            def do_DELETE(self):
+                self._handle("DELETE")
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def bearers(self) -> set:
+        return {b for (_m, _p, b, _body) in self.seen}
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class PortalWiringTest(trial_unittest.TestCase):
+    """The production path: build_portal(cfg) with NO injected callable, a real login against a
+    stub Worker, then a real logout."""
+
+    def setUp(self):
+        self.worker = _StubWorker()
+        self.addCleanup(self.worker.stop)
+        self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+
+    def _login(self, username, password, peer="203.0.113.9"):
+        from posternimap.auth import build_portal
+
+        creds = UsernamePassword(username.encode(), password.encode())
+        creds.peer_host = peer  # type: ignore[attr-defined]
+        return build_portal(self.cfg).login(creds, None, imap4.IAccount)
+
+    def test_a_good_login_acts_as_the_workers_identity_with_the_credential(self):
+        d = self._login(LABEL, PASSWORD)
+
+        def done(result):
+            _iface, avatar, _logout = result
+            acct = avatar.account
+            self.assertEqual(acct._imap_identity(), OWN)
+            self.assertEqual(acct._viewer, OWN)
+            self.assertNotEqual(acct._viewer, LABEL)
+            self.assertEqual(acct._client()._token, CRED)
+            login = [x for x in self.worker.seen if x[1] == "/api/door/login"]
+            self.assertEqual(len(login), 1)
+            self.assertEqual(login[0][2], SLOT)
+            self.assertEqual(login[0][3], {"username": LABEL, "password": PASSWORD, "clientIp": "203.0.113.9"})
+
+        return d.addCallback(done)
+
+    def test_a_wrong_password_does_not_log_in(self):
+        return self.assertFailure(self._login(LABEL, "wrong"), UnauthorizedLogin)
+
+    def test_a_wrong_slot_is_a_backend_fault_that_does_not_log_in(self):
+        self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_API_TOKEN_DOOR="not-the-slot")
+        d = self.assertFailure(self._login(LABEL, PASSWORD), UnauthorizedLogin)
+        return d.addCallback(lambda _r: self.flushLoggedErrors(AuthBackendError))
+
+    def test_logout_revokes_the_credential_at_the_worker(self):
+        d = self._login(LABEL, PASSWORD)
+
+        def done(result):
+            _iface, _avatar, logout = result
+            logout()
+            from twisted.internet import reactor
+
+            return task.deferLater(reactor, 0.3, lambda: None)
+
+        def check(_):
+            self.assertNotIn(CRED, self.worker.live)
+            self.assertIn(("POST", "/api/door/logout", CRED, {}), self.worker.seen)
+
+        return d.addCallback(done).addCallback(check)
+
+    def test_no_service_token_is_ever_presented(self):
+        """Everything the door sends is either the slot (login only) or the credential."""
+        d = self._login(LABEL, PASSWORD)
+
+        def done(result):
+            acct = result[1].account
+            acct._client().list_imap_drafts(OWN)
+            acct._imap_client().create_imap_draft(OWN, {"subject": "s"})
+            acct._imap_client().import_message(OWN, "archive", b"x")
+            acct._delete_client().delete_imap_draft(OWN, "d1")
+            acct._ensure_role_folders()
+            for method, path, bearer, _body in self.worker.seen:
+                self.assertIn(bearer, (SLOT, CRED), (method, path))
+                if path != "/api/door/login":
+                    self.assertEqual(bearer, CRED, path)
+                self.assertFalse(path.startswith("/api/imap/"), path)
+
+        return d.addCallback(done)
+
+    def test_role_queues_are_the_workers_answer_for_the_credential(self):
+        d = self._login(LABEL, PASSWORD)
+
+        def done(result):
+            acct = result[1].account
+            folders = acct._ensure_role_folders()
+            self.assertEqual([f.role for f in folders.values()], ["support@example.com"])
+            self.assertIn(("GET", "/api/whoami", CRED, {}), self.worker.seen)
+
+        return d.addCallback(done)
+
+    def test_no_queues_when_the_worker_lists_none(self):
+        self.worker.role_queues = []
+        d = self._login(LABEL, PASSWORD)
+        return d.addCallback(lambda r: self.assertEqual(r[1].account._ensure_role_folders(), {}))
+
+    def test_organize_and_delete_are_available_and_use_the_credential(self):
+        d = self._login(LABEL, PASSWORD)
+
+        def done(result):
+            acct = result[1].account
+            self.assertIsNone(acct._organize_refusal())
+            self.assertEqual(acct._delete_client()._token, CRED)
+            self.assertEqual(acct._imap_client()._token, CRED)
+
+        return d.addCallback(done)
+
+
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class EndedCredentialTest(trial_unittest.TestCase):
+    """T8: the Worker saying 401 ends the connection, from whichever call found out."""
+
+    def setUp(self):
+        self.worker = _StubWorker()
+        self.addCleanup(self.worker.stop)
+        self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+
+    def _connected(self):
+        from posternimap.auth import build_portal
+
+        server = PosternIMAP4Server()
+        server.portal = build_portal(self.cfg)
+        transport = StringTransport()
+        server.makeConnection(transport)
+        self.addCleanup(server.setTimeout, None)  # the idle timer is a pending call
+        creds = UsernamePassword(LABEL.encode(), PASSWORD.encode())
+        creds.peer_host = "203.0.113.9"  # type: ignore[attr-defined]
+        assert server.portal is not None
+        d = server.portal.login(creds, None, imap4.IAccount)
+        d.addCallback(server._watch_credential)
+        return server, transport, d
+
+    def _pause(self):
+        from twisted.internet import reactor
+
+        return task.deferLater(reactor, 0.3, lambda: None)
+
+    def test_a_revoked_credential_gets_a_bye_and_a_close_from_a_command_path(self):
+        server, transport, d = self._connected()
+
+        def revoke_then_call(result):
+            acct = result[1].account
+            self.worker.live.discard(CRED)  # a password change or a disable, at the Worker
+            with self.assertRaises(PosternAuthError):
+                acct._client().list_imap_drafts(OWN)
+            return self._pause()
+
+        def check(_):
+            self.assertIn(b"* BYE credential no longer valid", transport.value())
+            self.assertTrue(transport.disconnecting)
+
+        return d.addCallback(revoke_then_call).addCallback(check)
+
+    def test_the_role_queue_read_also_ends_it(self):
+        server, transport, d = self._connected()
+
+        def go(result):
+            self.worker.live.discard(CRED)
+            with self.assertRaises(PosternAuthError):
+                result[1].account._ensure_role_folders()
+            return self._pause()
+
+        return d.addCallback(go).addCallback(lambda _: self.assertTrue(transport.disconnecting))
+
+    def test_a_live_credential_is_left_alone_and_the_bye_is_sent_once(self):
+        server, transport, d = self._connected()
+
+        def go(result):
+            result[1].account._client().list_imap_drafts(OWN)
+            return self._pause()
+
+        def check(_):
+            self.assertNotIn(b"BYE", transport.value())
+            self.assertFalse(transport.disconnecting)
+            server._bye_credential_ended()
+            server._bye_credential_ended()
+            self.assertEqual(transport.value().count(b"BYE"), 1)
+
+        return d.addCallback(go).addCallback(check)

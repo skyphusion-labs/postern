@@ -212,7 +212,34 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         peer = self.transport.getPeer() if self.transport is not None else None
         # UNIXAddress has no host attribute; None falls back to the shared bucket.
         setattr(creds, "peer_host", getattr(peer, "host", None))
-        return self.portal.login(creds, None, imap4.IAccount)
+        d = self.portal.login(creds, None, imap4.IAccount)
+        d.addCallback(self._watch_credential)
+        return d
+
+    def _watch_credential(self, result):
+        """#1008 (T8): give the account a way to end this connection when its door
+        credential stops being valid, whichever command or poll finds out first."""
+        avatar = result[1] if isinstance(result, tuple) and len(result) > 1 else None
+        account = getattr(avatar, "account", avatar)
+        if account is not None and hasattr(account, "on_credential_lost"):
+            account.on_credential_lost = self._credential_lost
+        return result
+
+    def _credential_lost(self):
+        """Any thread: hop to the reactor, then say BYE and close."""
+        from twisted.internet import reactor
+
+        reactor.callFromThread(self._bye_credential_ended)
+
+    def _bye_credential_ended(self):
+        if getattr(self, "_credential_ended", False):
+            return
+        self._credential_ended = True
+        if self.transport is None:
+            return
+        log.msg("postern-imap: door credential ended, closing the connection")
+        self.sendLine(b"* BYE credential no longer valid")
+        self.transport.loseConnection()  # type: ignore[misc]
 
     def do_FETCH(self, tag, messages, query, uid=0):
         """FETCH with the response body hydrated in the threadpool, not the reactor (#457).

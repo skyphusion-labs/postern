@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 from .breaker import DISABLED as _DISABLED_BREAKER, CircuitBreaker
 from .measure import Meter
@@ -572,9 +572,22 @@ class PosternClient:
         transport: Any = None,
         meter: Optional[Meter] = None,
         breaker: Optional[CircuitBreaker] = None,
+        bound: bool = False,
+        on_unauthorized: Optional[Callable[[], None]] = None,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._token = token
+        # #1008: a BOUND client presents a human credential (a door credential), so the Worker
+        # knows who it is. Drafts and import then use the bound routes (/api/drafts, /api/import)
+        # and never ASSERT an identity: the identity argument below is ignored, because the
+        # Worker takes it from the credential. An unbound client (a service token) keeps the
+        # identity-asserting /api/imap/* seam, unchanged.
+        self._bound = bound
+        # #1008 (T8): called once per 401 the Worker answers. A door credential that has ended
+        # (password change, disable, revoke, idle or absolute expiry) answers 401 on its next
+        # request, from ANY command or the poll; the door turns that into a BYE and a close.
+        # Unset (every other mode) the 401 is only the error it always was.
+        self._on_unauthorized = on_unauthorized
         self._transport = transport or _HttpTransport(timeout)
         # A disabled Meter by default: all measurement hooks are no-ops unless an
         # enabled meter is injected (POSTERN_IMAP_MEASURE, threaded in from the account).
@@ -822,13 +835,16 @@ class PosternClient:
         unblocker 2). Unlike the session-bound /api/drafts, the IMAP door has no
         ambient identity, so it is asserted explicitly on every call.
         """
-        body = self._get("/api/imap/drafts", {"identity": identity})
+        if self._bound:
+            body = self._get("/api/drafts", {})
+        else:
+            body = self._get("/api/imap/drafts", {"identity": identity})
         return [Draft.from_json(d) for d in body.get("drafts", [])]
 
     def get_imap_draft(self, identity: str, draft_id: str) -> Optional[Draft]:
         try:
-            path = f"/api/imap/drafts/{urllib.parse.quote(draft_id, safe='')}"
-            body = self._get(path, {"identity": identity})
+            path = f"{self._drafts_base()}/{urllib.parse.quote(draft_id, safe='')}"
+            body = self._get(path, {} if self._bound else {"identity": identity})
         except PosternError as e:
             if e.status == 404:
                 return None
@@ -839,8 +855,9 @@ class PosternClient:
     def create_imap_draft(self, identity: str, fields: dict[str, Any]) -> Draft:
         """POST /api/imap/drafts -- create a durable draft (APPEND Drafts)."""
         payload = dict(fields)
-        payload["identity"] = identity
-        body = self._post("/api/imap/drafts", payload, expect_status=(200, 201))
+        if not self._bound:
+            payload["identity"] = identity
+        body = self._post(self._drafts_base(), payload, expect_status=(200, 201))
         draft = body.get("draft")
         if not draft:
             raise PosternError("draft create returned no draft")
@@ -860,10 +877,11 @@ class PosternClient:
         IMAP client as EXPUNGE(old uid) + the new higher UID, never a second draft.
         """
         payload = dict(fields)
-        payload["identity"] = identity
+        if not self._bound:
+            payload["identity"] = identity
         if updated_at is not None:
             payload["updatedAt"] = updated_at
-        path = f"/api/imap/drafts/{urllib.parse.quote(draft_id, safe='')}"
+        path = f"{self._drafts_base()}/{urllib.parse.quote(draft_id, safe='')}"
         url = self._base + path
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="PUT")
@@ -888,8 +906,11 @@ class PosternClient:
         return Draft.from_json(draft)
 
     def delete_imap_draft(self, identity: str, draft_id: str) -> None:
-        path = "/api/imap/drafts/" + urllib.parse.quote(draft_id, safe="")
-        self._delete(path, params={"identity": identity})
+        path = self._drafts_base() + "/" + urllib.parse.quote(draft_id, safe="")
+        self._delete(path, params=None if self._bound else {"identity": identity})
+
+    def _drafts_base(self) -> str:
+        return "/api/drafts" if self._bound else "/api/imap/drafts"
 
     def import_message(self, identity: str, folder: str, raw_mime: bytes) -> None:
         """POST /api/imap/import -- persist an APPEND miss (#352 core unblocker 3).
@@ -900,12 +921,13 @@ class PosternClient:
         """
         import base64
 
-        payload = {
-            "identity": identity,
+        payload: dict[str, Any] = {
             "folder": folder,
             "rawMime": base64.b64encode(raw_mime).decode("ascii"),
         }
-        self._post("/api/imap/import", payload, expect_status=(200, 201))
+        if not self._bound:
+            payload["identity"] = identity
+        self._post("/api/import" if self._bound else "/api/imap/import", payload, expect_status=(200, 201))
 
     def get_folders(self, *, to: Optional[str] = None) -> list[FolderInfo]:
         """GET /api/folders -- server-authoritative counts + durable UIDVALIDITY
@@ -978,6 +1000,11 @@ class PosternClient:
             raise
         # ANY status, including 401/403/5xx: the Worker ANSWERED, so the path works.
         self._breaker.record_success()
+        if status == 401 and self._on_unauthorized is not None:
+            try:
+                self._on_unauthorized()
+            except Exception:  # a broken hook must never change what the caller sees
+                pass
         return status, raw
 
     def _get_raw(self, path: str) -> tuple[int, dict[str, str], bytes]:

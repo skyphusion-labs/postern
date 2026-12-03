@@ -116,6 +116,16 @@ class Config:
     # origin + /api/smtp-auth. Gated by the transport token, NOT the API token.
     smtp_auth_url: Optional[str] = None
     transport_token: Optional[str] = None  # POSTERN_TRANSPORT_TOKEN
+    # #1008: the `door` slot (POSTERN_API_TOKEN_DOOR). Set in native mode, it turns the IMAP
+    # login into the SAME password login webmail uses: the door exchanges (username,
+    # password, client address) at POST /api/door/login for a short-lived door credential and
+    # acts with that credential and nothing else. It can reach no mail route itself.
+    door_token: Optional[str] = None
+
+    @property
+    def door_login(self) -> bool:
+        """True when the native login is bound at the Worker (a door credential per login)."""
+        return self.auth_mode == "native" and self.door_token is not None
 
     # --- ldap mode (mirrors relay/auth_ldap.go env knobs, byte-symmetric #182) ---
     # Direct-bind + self-read is the model of record (docs/AUTH-CONTRACT.md 5b):
@@ -328,6 +338,28 @@ class Config:
         delete_token = (e.get("POSTERN_API_TOKEN_DELETE") or "").strip() or None
         imap_token = (e.get("POSTERN_API_TOKEN_IMAP") or "").strip() or None
 
+        door_token = (e.get("POSTERN_API_TOKEN_DOOR") or "").strip() or None
+        if door_token is not None:
+            if auth_mode != "native":
+                raise ConfigError(
+                    "POSTERN_API_TOKEN_DOOR is only used in native auth mode (the one password login "
+                    f"shared with webmail); it is set but the auth mode is {auth_mode}. Unset it."
+                )
+            held = [
+                name
+                for name, value in (
+                    ("POSTERN_API_TOKEN", api_token),
+                    ("POSTERN_API_TOKEN_IMAP", imap_token),
+                    ("POSTERN_API_TOKEN_DELETE", delete_token),
+                    ("POSTERN_TRANSPORT_TOKEN", e.get("POSTERN_TRANSPORT_TOKEN") or None),
+                )
+                if value
+            ]
+            if held:
+                raise ConfigError(
+                    "native auth mode with POSTERN_API_TOKEN_DOOR acts with the user's own door "
+                    "credential and holds no other secret; unset " + ", ".join(held) + "."
+                )
         if auth_mode in USER_TOKEN_MODES and (imap_token or delete_token):
             raise ConfigError(
                 f"POSTERN_API_TOKEN_IMAP and POSTERN_API_TOKEN_DELETE are not used in {auth_mode} "
@@ -346,14 +378,14 @@ class Config:
 
         # native/ldap/system all need the per-function service token to read the
         # store after authenticating the user.
-        if auth_mode in SERVICE_TOKEN_MODES and not api_token:
+        if auth_mode in SERVICE_TOKEN_MODES and not api_token and door_token is None:
             raise ConfigError(
                 f"{auth_mode} auth mode needs POSTERN_API_TOKEN (the per-function service token the proxy reads the store with)"
             )
 
         smtp_auth_url = (e.get("POSTERN_SMTP_AUTH_URL") or "").strip() or None
         transport_token = e.get("POSTERN_TRANSPORT_TOKEN") or None
-        if auth_mode == "native":
+        if auth_mode == "native" and door_token is None:
             if not transport_token:
                 raise ConfigError(
                     "native auth mode needs POSTERN_TRANSPORT_TOKEN (the transport-seam bearer for POST /api/smtp-auth)"
@@ -564,6 +596,7 @@ class Config:
             token_identity=token_identity,
             smtp_auth_url=smtp_auth_url,
             transport_token=transport_token,
+            door_token=door_token,
             ldap_url=ldap_url,
             ldap_starttls=ldap_starttls,
             ldap_bind_dn_template=ldap_bind_dn_template,
