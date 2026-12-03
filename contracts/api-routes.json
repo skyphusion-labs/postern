@@ -216,6 +216,33 @@
       "note": "folder sent|archive|trash|junk; rawMime is base64, refused 413 E_PAYLOAD_TOO_LARGE (before parse) past 22 MiB decoded (#493)"
     },
     {
+      "id": "door-login",
+      "method": "POST",
+      "path": "/api/door/login",
+      "match": "exact",
+      "scope": "door",
+      "auth": "bearer",
+      "note": "#1008: runs the webmail sign-in path (account throttle, per-IP layer on clientIp, dummy hash, legacy hash rehash) and mints a door credential. 200 {ok:true, credential, identity, expiresIn}; 200 {ok:false} for a bad login (the smtp-auth convention); 429 with Retry-After; 503. Refused 403 unless WEBMAIL_AUTH_BACKEND is native"
+    },
+    {
+      "id": "door-logout",
+      "method": "POST",
+      "path": "/api/door/logout",
+      "match": "exact",
+      "scope": "read",
+      "auth": "bearer",
+      "note": "#1008: a door credential revokes itself (the door calls it on connection close). Any other credential is 403 E_DOOR_CREDENTIAL_REQUIRED"
+    },
+    {
+      "id": "human-import",
+      "method": "POST",
+      "path": "/api/import",
+      "match": "exact",
+      "scope": "organize",
+      "auth": "bearer",
+      "note": "#1008: file a raw message as the caller's own private copy (the IMAP APPEND, human edition). The identity is the credential's bound From, never a body field; a body identity that differs is 403. Same folders, size cap and rules as /api/imap/import"
+    },
+    {
       "id": "imap-roles",
       "method": "GET",
       "path": "/api/imap/roles",

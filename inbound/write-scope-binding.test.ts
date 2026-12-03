@@ -66,7 +66,9 @@ const REQUESTS: Record<string, (id: string) => { path: string; body: Json }> = {
 
 describe("every organize route is covered (derived from the route table)", () => {
   it("the organize rows are exactly the requests below (the loops are not vacuous)", () => {
-    const rows = ROUTE_TABLE.filter((r) => r.scope === "organize").map((r) => r.id).sort();
+    // human-import (#1008) files a new private copy under the caller's own identity; it is not a state
+    // write on existing mail, and its identity binding is proved in door-login.test.ts.
+    const rows = ROUTE_TABLE.filter((r) => r.scope === "organize" && r.id !== "human-import").map((r) => r.id).sort();
     expect(rows).toEqual(Object.keys(REQUESTS).sort());
   });
 });
