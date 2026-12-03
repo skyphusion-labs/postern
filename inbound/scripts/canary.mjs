@@ -15,8 +15,8 @@
 //   C3  the reader must be a read-only identity bound to ONE address. Before it sends
 //       anything the canary asks GET /api/whoami and refuses (RED) unless the identity
 //       scope is that one address and the capabilities are exactly ["read"]. A read
-//       identity under AGENT_READ_SCOPE=estate reads the whole estate, and that is
-//       caught here, not assumed.
+//       identity under AGENT_READ_SCOPE unset or estate reads the whole estate unless it
+//       was minted with ownRead:true (#987), and that is caught here, not assumed.
 //   C4  public logs: status codes, counts and an 8-character nonce prefix only. No
 //       response body, address, subject, token or SMTP transcript is ever printed.
 //

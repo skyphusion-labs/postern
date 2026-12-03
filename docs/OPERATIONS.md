@@ -189,7 +189,8 @@ Each run (every 30 minutes):
 1. Asks `GET /api/whoami` with the reader token and goes **red before sending** unless the
    identity reads exactly one address (the canary address), holds exactly `["read"]`, and
    holds no delegation. A read identity under `AGENT_READ_SCOPE` unset or `estate` reads the
-   whole estate, so set `granted` first (see [DELEGATION.md](DELEGATION.md) section 4.1).
+   whole estate, so mint the canary identity with `"ownRead": true` (SEND-IDENTITIES.md section 10),
+   which pins it to its own address whatever `AGENT_READ_SCOPE` says.
 2. Takes the run start from the worker's own `Date` header (no runner clock skew).
 3. Sends one probe through an SMTP account you hold at a third party (curl over SMTPS,
    no dependency), subject `postern-canary <32 hex chars from 16 random bytes>`.
@@ -204,8 +205,8 @@ secrets are the wrong place):
 |---|---|
 | `POSTERN_CANARY_BASE_URL` | the worker origin |
 | `POSTERN_CANARY_TO` | a dedicated address on your domain that Email Routing delivers to the worker |
-| `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
-| `POSTERN_CANARY_SMTP_URL`, `_USER`, `_PASS` | a free SMTP account outside Cloudflare, for example `smtps://smtp.gmail.com:465` with an app password |
+| `POSTERN_CANARY_READ_TOKEN` | a runtime identity bound to that address, minted with `scopes:["read"]` and `ownRead:true` ([SEND-IDENTITIES.md](SEND-IDENTITIES.md) section 10) |
+| `POSTERN_CANARY_SMTP_URL`, `_USER`, `_PASS` | a free SMTP account outside Cloudflare |
 | `POSTERN_CANARY_FROM` | that account's address; its domain must **not** be in `TRUSTED_SENDER_DOMAINS` |
 
 Properties and limits, stated plainly:

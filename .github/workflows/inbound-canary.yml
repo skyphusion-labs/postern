@@ -10,11 +10,11 @@ name: inbound-canary
 # Secrets live in the GitHub ENVIRONMENT `inbound-canary` (give it a branch policy of
 # `main` only, as `production` has for the deploy secrets), not in repository secrets:
 #   POSTERN_CANARY_BASE_URL    worker origin
-#   POSTERN_CANARY_READ_TOKEN  a RUNTIME agent identity: scopes ["read"], bound to the ONE
-#                              canary address. No send, organize or delete. The canary
+#   POSTERN_CANARY_READ_TOKEN  a RUNTIME agent identity: scopes ["read"], ownRead true,
+#                              bound to the ONE canary address. No send, organize or delete. The canary
 #                              refuses to run (red) if /api/whoami says otherwise.
 #   POSTERN_CANARY_TO          that canary address
-#   POSTERN_CANARY_SMTP_URL    a sender OUTSIDE our Cloudflare account, e.g. smtps://smtp.gmail.com:465
+#   POSTERN_CANARY_SMTP_URL    a sender OUTSIDE our Cloudflare account,
 #   POSTERN_CANARY_SMTP_USER / POSTERN_CANARY_SMTP_PASS   its credential
 #   POSTERN_CANARY_FROM        the probe's From (a domain NOT in TRUSTED_SENDER_DOMAINS)
 # No Cloudflare token, and nothing with Email Routing write, is used here.
