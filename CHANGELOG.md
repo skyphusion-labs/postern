@@ -21,8 +21,9 @@ mismatched MCP tag fails before it publishes.
   write back. The decision to tear down is made in SQL inside the batch, not from an earlier read.
   The replacement session of a password change is written only while the new password is still the
   stored one, so a reset landing in the gap leaves no session.
-- The IMAP door checks a bound credential on a timer that starts at login and on every NOOP, in
-  every folder and with no folder selected, and closes with `* BYE` when the Worker refuses it or
+- The IMAP door checks a bound credential on its own timer (`POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS`,
+  30 by default, independent of the mail poll) that starts at login, and on every NOOP, in
+  every folder and with no folder selected; checks in flight are shared; a broken tick loop closes the connection; and closes with `* BYE` when the Worker refuses it or
   cannot be asked three checks in a row. The check is one `GET /api/whoami`; a young positive
   answer (5 s) is reused. An idle connection still keeps its credential's `last_used_at` fresh.
 - The operator check on the admin-only debug routes admits the static `both` token by name.

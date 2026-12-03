@@ -814,10 +814,10 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         self.assertIn(b"a1 OK", transport.value())
 
     @defer.inlineCallbacks
-    def test_with_the_poll_off_a_noop_still_checks_and_no_tick_runs(self):
+    def test_with_the_check_timer_off_a_noop_still_checks_and_no_tick_runs(self):
         from posternimap.auth import build_portal
 
-        cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_POLL_SECONDS="0", POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS="0", POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
         server = PosternIMAP4Server()
         server.portal = build_portal(cfg)
         transport = StringTransport()
@@ -830,6 +830,54 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         before = len(self.worker.seen)
         yield defer.maybeDeferred(server.do_NOOP, b"a1")
         yield self._assert_heard(transport, before)
+
+
+    @defer.inlineCallbacks
+    def test_the_check_timer_is_independent_of_the_mail_poll(self):
+        """POSTERN_IMAP_POLL_SECONDS=0 turns the mail poll off, not the revoke check."""
+        from posternimap.auth import build_portal
+
+        cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_POLL_SECONDS="0", POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        self.assertEqual((cfg.imap_poll_seconds, cfg.imap_credential_check_seconds), (0, 30))
+        server = PosternIMAP4Server()
+        server.portal = build_portal(cfg)
+        transport = StringTransport()
+        server.makeConnection(transport)
+        self.addCleanup(server.setTimeout, None)
+        yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.addCleanup(lambda: server._stop_door_poll())
+        self.assertTrue(server._door_poll is not None and server._door_poll.running)
+        self.worker.live.discard(CRED)
+        before = len(self.worker.seen)
+        yield defer.maybeDeferred(server._door_tick)
+        yield self._assert_heard(transport, before)
+
+    def test_a_negative_check_interval_is_refused(self):
+        with self.assertRaises(ConfigError):
+            _cfg(POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS="-1")
+
+    @defer.inlineCallbacks
+    def test_pipelined_noops_share_one_check_in_flight(self):
+        server, _transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)
+        before = self._whoami_calls()
+        yield defer.gatherResults([defer.maybeDeferred(server.do_NOOP, b"a%d" % i) for i in range(5)])
+        self.assertEqual(self._whoami_calls() - before, 1, "five pipelined NOOPs made more than one Worker read")
+
+    @defer.inlineCallbacks
+    def test_a_tick_loop_that_breaks_closes_the_connection(self):
+        server, transport, _result = yield self._revoked_after_login()
+        self.worker.live.add(CRED)
+        server._stop_door_poll()
+        server._door_tick = lambda: 1 / 0  # the loop body itself raises
+        from twisted.internet.task import LoopingCall
+
+        server._door_poll = LoopingCall(server._door_tick)
+        server._door_poll.start(0.01, now=False).addErrback(server._door_poll_died)
+        yield self._pause(0.2)
+        self.flushLoggedErrors(ZeroDivisionError)
+        self.assertIn(b"* BYE", transport.value())
+        self.assertTrue(transport.disconnecting)
 
 
 class EntrypointDoorSlotTest(unittest.TestCase):

@@ -20,6 +20,7 @@ async function setup() {
   const r = realEnv({
     ALLOWED_FROM_DOMAIN: "skyphusion.org",
     WEBMAIL_AUTH_BACKEND: "native",
+    POSTERN_API_TOKEN_DOOR: "door-slot-secret",
     DEFAULT_FROM: "noreply@skyphusion.org",
     EMAIL: { async send() { return { messageId: "p" }; } },
   });
@@ -39,6 +40,9 @@ async function setup() {
   expect((await call("POST", "/api/admin/users", { token: OPERATOR, body: { username: A, password: PASSWORD } })).status).toBe(201);
   const login = await call("POST", "/api/session", { body: { username: A, password: PASSWORD } });
   expect(login.status, login.text).toBe(200);
+  // One live door credential for the account, so every "stands" assertion has one to lose.
+  const door = await call("POST", "/api/door/login", { token: "door-slot-secret", body: { username: A, password: PASSWORD } });
+  expect(door.status, door.text).toBe(200);
   const get = (n: string) => login.headers.getSetCookie().find((c) => c.startsWith(n + "="))!.split(";")[0];
   const cookie = `${get("__Host-postern_session") ?? get("postern_session")}; ${get("__Host-postern_csrf") ?? get("postern_csrf")}`;
   return { ...r, call, cookie, csrf: login.body.csrfToken as string };
@@ -58,7 +62,7 @@ function breakTeardown(env: { DB: any }) { // eslint-disable-line @typescript-es
 const account = (s: Awaited<ReturnType<typeof setup>>) => ({
   row: s.raw.prepare("SELECT from_addr, secret_hash, disabled FROM smtp_credentials WHERE username = ?").get(A) as Json | undefined,
   sessions: (s.raw.prepare("SELECT COUNT(*) AS n FROM webmail_sessions").get() as Json).n,
-  // Door credentials of this account that are still live (none are minted here; the count must not move).
+  // Door credentials that are still live (setup mints one).
   door: (s.raw.prepare("SELECT COUNT(*) AS n FROM credentials WHERE type = 'door' AND revoked_at IS NULL").get() as Json).n,
 });
 
@@ -216,5 +220,78 @@ describe("#1028: the account write and the teardown are one batch", () => {
     expect(rot.status, rot.text).toBeLessThan(300);
     const left = (s.raw.prepare("SELECT COUNT(*) AS n FROM webmail_sessions WHERE username = ?").get(B) as Json).n;
     expect(left, "the rotation ended the session that appeared in its gap").toBe(0);
+  });
+
+  // --- the door credential, asserted on the ROW (a deleted account's credential fails to
+  //     resolve anyway, so a resolve test cannot see whether the row was revoked) ---
+
+  it("a delete and a legacy delete revoke the account's door credential rows", async () => {
+    for (const del of [
+      (s: Awaited<ReturnType<typeof setup>>) => s.call("DELETE", `/api/admin/users/${A}`, { token: OPERATOR }),
+      (s: Awaited<ReturnType<typeof setup>>) => s.call("DELETE", `/api/admin/smtp-credentials/${A}`, { token: OPERATOR }),
+    ]) {
+      const s = await setup();
+      expect(account(s).door, "control: one live door credential before").toBe(1);
+      expect((await del(s)).status).toBe(200);
+      expect(account(s).door, "no door row of the account is left unrevoked").toBe(0);
+      expect(account(s).sessions).toBe(0);
+    }
+  });
+
+  // --- ONE batch at every site: the WRITE (or a mirror statement) failing must leave the
+  //     sessions and the door credential standing. Breaking the teardown cannot show this at
+  //     the sites where the teardown runs first: it stops the write by order alone. ---
+
+  const sites: Array<[string, (s: Awaited<ReturnType<typeof setup>>) => Promise<{ status: number }>]> = [
+    ["From change", (s) => s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { from: "alice.new@skyphusion.org" } })],
+    ["disable", (s) => s.call("PATCH", `/api/admin/users/${A}`, { token: OPERATOR, body: { disabled: true } })],
+    ["operator reset", (s) => s.call("POST", `/api/admin/users/${A}/password`, { token: OPERATOR, body: { password: NEXT } })],
+    ["delete", (s) => s.call("DELETE", `/api/admin/users/${A}`, { token: OPERATOR })],
+    ["legacy rotate", (s) => s.call("POST", "/api/admin/smtp-credentials", { token: OPERATOR, body: { username: A, password: NEXT + "-legacy" } })],
+    ["legacy delete", (s) => s.call("DELETE", `/api/admin/smtp-credentials/${A}`, { token: OPERATOR })],
+    ["own password change", (s) => s.call("POST", "/api/session/password", { cookie: s.cookie, csrf: s.csrf, body: { currentPassword: PASSWORD, newPassword: NEXT } })],
+  ];
+  const faults: Array<[string, RegExp]> = [
+    ["the account write", /^(UPDATE smtp_credentials SET|DELETE FROM smtp_credentials|INSERT INTO smtp_credentials)/],
+    ["a mirror statement", /^INSERT OR IGNORE INTO principal_addresses/],
+  ];
+  for (const [site, run] of sites) {
+    for (const [what, re] of faults) {
+      it(`${site}: ${what} failing leaves the sessions and the door credential standing`, async () => {
+        const s = await setup();
+        const before = account(s);
+        expect(before.sessions).toBeGreaterThan(0);
+        expect(before.door).toBeGreaterThan(0);
+        const real = s.env.DB.prepare.bind(s.env.DB);
+        let hit = false;
+        (s.env.DB as any).prepare = (sql: string) => { // eslint-disable-line @typescript-eslint/no-explicit-any
+          const stmt = real(sql);
+          if (!re.test(sql)) return stmt;
+          const boom = () => { hit = true; throw new Error("write unavailable"); };
+          return { ...stmt, bind: (...a: unknown[]) => ({ ...stmt.bind(...a), run: boom, batchRun: boom }) };
+        };
+        const res = await run(s);
+        expect(hit, "the fault was really reached").toBe(true);
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        expect(account(s), "nothing moved: not the account, not the sessions, not the door credential").toEqual(before);
+      });
+    }
+  }
+
+  it("the caller's own old session rides in the batch: if it cannot be ended the password change does not land", async () => {
+    const s = await setup();
+    const before = account(s);
+    const real = s.env.DB.prepare.bind(s.env.DB);
+    let hit = false;
+    (s.env.DB as any).prepare = (sql: string) => { // eslint-disable-line @typescript-eslint/no-explicit-any
+      const stmt = real(sql);
+      if (!sql.startsWith("DELETE FROM webmail_sessions WHERE id_hash = ?")) return stmt;
+      const boom = () => { hit = true; throw new Error("unavailable"); };
+      return { ...stmt, bind: (...a: unknown[]) => ({ ...stmt.bind(...a), run: boom, batchRun: boom }) };
+    };
+    const change = await s.call("POST", "/api/session/password", { cookie: s.cookie, csrf: s.csrf, body: { currentPassword: PASSWORD, newPassword: NEXT } });
+    expect(hit).toBe(true);
+    expect(change.status).toBeGreaterThanOrEqual(500);
+    expect(account(s)).toEqual(before);
   });
 });

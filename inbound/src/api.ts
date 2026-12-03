@@ -1640,7 +1640,7 @@ function memberWriteScope(resolution: AuthResolution): store.AccessScope {
  *  else is `svc_unrecognized`: a handler that needs the operator allow-lists `svc_both`, so a
  *  credential type added later (one that gains an admin cap, say) is refused until someone
  *  decides it should be admitted (#1029 M15). */
-function adminActorOf(resolution: AuthResolution): AuditActor {
+export function adminActorOf(resolution: AuthResolution): AuditActor {
   if (resolution.scope === "admin" && !resolution.caps) return { kind: "service", id: "svc_admin" };
   if (resolution.scope === "both" && !resolution.caps && !resolution.viaSession) return OPERATOR_ACTOR;
   return { kind: "service", id: "svc_unrecognized" };
@@ -2605,7 +2605,7 @@ function transportAuthorized(request: Request, env: Env): boolean {
 // is what `boundReadMember` and `agentEstateRead` both read. The earlier wording here said
 // no Bearer carries caps, which was wrong for the registry case and is the discriminator
 // #718 turns on, so it is corrected rather than left to mislead the next reader.
-interface AuthResolution extends TokenResolution {
+export interface AuthResolution extends TokenResolution {
   caps?: string[];
   /** Set only for a RUNTIME agent identity (#801): its stable agent_identities id. */
   identityId?: string;

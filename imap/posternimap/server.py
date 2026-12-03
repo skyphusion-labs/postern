@@ -26,7 +26,7 @@ from typing import Optional
 from twisted.cred import credentials
 from twisted.cred.error import UnauthorizedLogin
 from twisted.internet import protocol
-from twisted.internet.defer import maybeDeferred
+from twisted.internet.defer import Deferred, maybeDeferred
 from twisted.mail import imap4
 from twisted.python import log
 from twisted.python.compat import networkString
@@ -242,9 +242,14 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         if seconds <= 0 or self._door_poll is not None:
             return
         self._door_poll = LoopingCall(self._door_tick)
-        self._door_poll.start(seconds, now=False).addErrback(
-            lambda f: log.err(f, "postern-imap: credential check loop stopped")
-        )
+        self._door_poll.start(seconds, now=False).addErrback(self._door_poll_died)
+
+    def _door_poll_died(self, failure):
+        """The tick loop itself broke (not a check inside it, which is counted). An unwatched
+        connection is not a safe one: fail CLOSED."""
+        log.err(failure, "postern-imap: credential check loop stopped; closing the connection")
+        self._door_poll = None
+        self._bye_credential_ended()
 
     def _stop_door_poll(self):
         poll, self._door_poll = self._door_poll, None
@@ -261,6 +266,7 @@ class PosternIMAP4Server(imap4.IMAP4Server):
     _DOOR_MAX_MISSES = 3
     # A positive answer this young is reused, so a NOOP loop is not one Worker read each.
     _DOOR_FRESH_SECONDS = 5.0
+    _door_pending = None
     _door_misses = 0
     _door_ok_at = None
 
@@ -278,7 +284,25 @@ class PosternIMAP4Server(imap4.IMAP4Server):
             return None
         if self._door_ok_at is not None and time.monotonic() - self._door_ok_at < self._DOOR_FRESH_SECONDS:
             return None
+        # Checks in flight are shared: NOOPs pipelined before the first answer wait for it
+        # instead of each starting a Worker read.
+        if self._door_pending is not None:
+            waiter = Deferred()
+
+            def release(result):
+                waiter.callback(None)
+                return result
+
+            self._door_pending.addBoth(release)
+            return waiter
         d = in_pool(account.check_credential_live)
+        self._door_pending = d
+
+        def done(result):
+            self._door_pending = None
+            return result
+
+        d.addBoth(done)
         d.addCallbacks(self._door_answered, self._door_unanswered)
         return d
 

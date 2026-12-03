@@ -639,7 +639,8 @@ async function handleChangePassword(request: Request, env: Env, url: URL, rawId:
   // rotated: revoked here, then replaced by the fresh one minted below. The password write
   // and the end of the other sessions and the door credentials are ONE batch (#1028), and
   // the teardown is tied to the new hash, so a lost compare-and-set ends nothing.
-  const end = teardown({ exceptIdHash: await sha256Hex(rawId) });
+  const ownIdHash = await sha256Hex(rawId);
+  const end = teardown({ exceptIdHash: ownIdHash, alsoEndId: ownIdHash });
   const nextHash = await hashSecret(next, env);
   const changed = await setPassword(env, cred.username, nextHash, new Date().toISOString(), cred.secretHash, end);
   if (!changed) {
@@ -647,7 +648,6 @@ async function handleChangePassword(request: Request, env: Env, url: URL, rawId:
     return sjson({ ok: false, error: "E_AUTH_FAILED" }, 401);
   }
   const ended = end.ended;
-  await revokeSession(env, rawId);
   // The replacement session is written only while the hash just set is still the stored one,
   // so an operator reset landing between the compare-and-set and this insert leaves no session.
   const minted = await insertSessionIfCurrent(env, {

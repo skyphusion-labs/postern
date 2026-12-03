@@ -412,6 +412,12 @@ code assumes, both as the write's `meta.changes` and as `SELECT changes()`. Any 
 statement that reports no count at all, is a defect to fix before relying on those guards.
 `--local` rehearses it against wrangler's local store, which reports `changes()` only.
 
+**Limit.** This measures `wrangler d1 execute` (the D1 HTTP API), not `DB.batch` from the Worker
+binding, which is where the code reads `meta.changes` inside a batch. The two share the engine
+and the statement semantics, but the check does not run through the binding. The teardown guards
+themselves are state conditions (the row holds the new hash, the stored From differs) and do not
+depend on the count.
+
 ## 5. Projection version after a renderer bump
 
 When `PROJECTION_VERSION` in the worker changes, every cached `projected_size` is

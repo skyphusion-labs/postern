@@ -157,7 +157,8 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   `/api/import`) and assert no identity; role queues come from the credential's own
   `/api/whoami`. When the Worker answers 401 for the credential (password change, disable,
   delete, From change, revoke, expiry) the connection gets `* BYE` and closes. The door asks
-  (`GET /api/whoami`) on a timer that starts at login (every `POSTERN_IMAP_POLL_SECONDS`) and on
+  (`GET /api/whoami`) on a timer that starts at login (every `POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS`,
+  independent of the mail poll) and on
   every NOOP, whatever folder is selected or none, and also closes after three checks in a row
   that the Worker could not answer. The timer keeps a credential's idle clock fresh while the
   connection is open, so the 30 minute idle limit bounds a credential nobody holds, not an idle
@@ -228,6 +229,7 @@ All config is environment-driven (no flags), so it drops into a systemd
 | `AUTH_THROTTLE_GLOBAL_WINDOW_SECONDS` | no | `60` | aggregate window + global cooldown |
 | `POSTERN_IMAP_WINDOW` | no | `500` | cap INBOX/Sent to the most-recent N at SELECT (0 = unlimited; All is always unbounded) |
 | `POSTERN_IMAP_POLL_SECONDS` | no | `30` | live-refresh interval while selected: re-poll the store and push EXISTS for new mail (0 = disable) |
+| `POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS` | no | `30` | how often a door-credential or personal-token connection asks the Worker whether the credential still stands (`GET /api/whoami`), whatever folder is selected. Independent of the mail poll. `0` = no timer; a NOOP still checks, and a connection that sends none is only ended by its next Worker call |
 | `POSTERN_IMAP_MEASURE` | no | `false` | emit additive, structured `@measure` read-path diagnostics to the log (journald); behaviour-neutral, off by default (see `MEASUREMENT.md`) |
 | `POSTERN_IMAP_WIRE_TRACE` | no | `false` | log each received command line + sent response line for protocol diagnosis; LOGIN/AUTHENTICATE args redacted at capture; off by default (zero behaviour change) -- diagnostic-window use only, not a steady-state setting |
 | `POSTERN_IMAP_VIEWER_MODE` | no | `estate` | `estate` = the whole shared mailbox (historical door, byte-identical). `per_account` = scope every real folder to the login's viewer address V (see below). A **view** tier, not a credential boundary (#357) |

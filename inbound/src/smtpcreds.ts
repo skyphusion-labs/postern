@@ -403,6 +403,9 @@ export interface Teardown {
   onlyWithHash?: string;
   /** Keep this session out of the sweep (change password rotates the caller's own). */
   exceptIdHash?: string;
+  /** End this one session too, as its own statement in the same batch (the caller's own old
+   *  session, on a password change). Not counted in `ended`. */
+  alsoEndId?: string;
   /** Filled from the batch result: browser sessions ended, door credentials not counted. */
   ended: number;
 }
@@ -414,8 +417,9 @@ export function teardown(opts: Omit<Teardown, "ended"> = {}): Teardown {
 /**
  * The two teardown statements, sessions then door credentials. A pre-0015 session row has no
  * username and is matched by the account's stored From, read in SQL. Door rows are matched
- * through the password credential row whatever its state, so a delete (whose mirror revokes
- * that row in the same batch) still reaches the principal's door rows.
+ * through the password credential row, in any state. (The teardown runs before the mirror
+ * revokes that row, so this is not load-bearing for a delete; it keeps the match independent of
+ * the order the statements run in.)
  */
 function teardownStatements(env: Env, username: string, t: Teardown): D1PreparedStatement[] {
   const u = normalizeUsername(username);
@@ -440,6 +444,9 @@ function teardownStatements(env: Env, username: string, t: Teardown): D1Prepared
       "UPDATE credentials SET revoked_at = ? WHERE type = 'door' AND revoked_at IS NULL AND principal_id IN " +
         "(SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ?)" + guard,
     ).bind(new Date().toISOString(), u, ...args),
+    ...(t.alsoEndId === undefined
+      ? []
+      : [env.DB.prepare("DELETE FROM webmail_sessions WHERE id_hash = ?" + guard).bind(t.alsoEndId, ...args)]),
   ];
 }
 

@@ -475,8 +475,9 @@ class PosternAccount:
 
     @property
     def credential_check_seconds(self) -> float:
-        """How often an idle connection re-checks the credential: the poll interval."""
-        return float(self._cfg.imap_poll_seconds or 0)
+        """How often an idle connection re-checks the credential (its own interval, not the
+        mail poll's: POSTERN_IMAP_POLL_SECONDS=0 does not turn the revoke check off)."""
+        return float(self._cfg.imap_credential_check_seconds or 0)
 
     def check_credential_live(self) -> None:
         """BLOCKING: ask the Worker whether this credential still stands (#1028).
