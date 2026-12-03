@@ -13,6 +13,21 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.20.1
+
+PATCH (2026-12-03). A sender whose From carries a display name reads their own imported Sent
+copy and its Bcc list (#996), and import accepts only a strictly shaped From that is the caller's
+own address.
+
+**Upgrade.**
+
+- No migration, binding, var or secret. The IMAP door is unchanged.
+- **Sent import is stricter.** A From that is not a bare address, or one display name plus one
+  `<address>`, gets 400 E_VALIDATION_ERROR (comments, groups, trailing text, control characters,
+  several addresses). A well-formed From that is not the caller's still gets 403
+  E_IDENTITY_MISMATCH. Archive, trash and junk imports with such a From are kept as the caller's
+  own untrusted copy and are not delivered to the listed recipients.
+
 - **A sender reads their own imported Sent copy whatever shape From has (postern#996).** The owner check and the Sent and inbox lenses compared the whole From header with the sender's address, so `Alice <alice@example.com>` gave 404 on get and was missing from the Sent list. They now compare the parsed address, case-insensitively. A different address is still out of reach. A From that is not exactly one mailbox (two addresses, a second bracket pair, a NUL byte) reads as no address. The Sent import accepts only a strictly shaped From that is the caller's own address: a bare `local@domain`, or an optional display name (plain atoms, or one quoted string with no angle bracket inside) and exactly one `<local@domain>`, nothing after it, no comment, group, semicolon, route or control character. Any other shape is 400; a strictly shaped From that is not the caller's is 403.
 
 ## v1.20.0
