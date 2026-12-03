@@ -148,7 +148,9 @@ describe("#828 legacy SHA-256 rows keep verifying and are upgraded on sign-in", 
       }
       return stmt as never;
     };
-    expect((await s.signIn()).status).toBe(200); // it verified against the row it read
+    // It verified against the row it read, but the password changed before the session was
+    // written, so no session is minted for the old password (signin-password-race.test.ts).
+    expect((await s.signIn()).status).toBe(401);
     expect(fired).toBe(true);
     expect(s.stored()).toBe(reset); // the reset, not the upgrade
   });
