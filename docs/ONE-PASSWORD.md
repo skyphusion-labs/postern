@@ -71,6 +71,7 @@ To roll back, restore the four secrets and unset the slot.
 - A holder of the door slot can test passwords (5 per account per lock cycle), lock any account
   out of webmail and IMAP, and choose the client address the per-address throttle sees. It cannot
   read mail. Rotate it with `wrangler secret put POSTERN_API_TOKEN_DOOR`, then restart the door.
+- Disabling an account is read live, not a revoke: when the account is enabled again, its unexpired personal tokens work again. Use `POST /api/admin/revoke-tokens/{username}` to end them.
 - `WEBMAIL_AUTH_BACKEND` other than `native` turns this off: no door login, no personal tokens.
 - `ldap` and `system` door modes are unchanged; only the native login is bound at the Worker.
 
