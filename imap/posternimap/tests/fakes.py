@@ -790,7 +790,8 @@ class FakeTransport:
             elif field == "body":
                 matched = q in body
             else:
-                matched = q in subj or q in body
+                # The real worker's text field also covers the Bcc column (SUBSTR_TEXT_COLUMNS).
+                matched = q in subj or q in body or q in (m.get("bcc") or "").lower()
             if not matched or (direction and m.get("direction") != direction):
                 return False
             # #403: the same split the list path applies.

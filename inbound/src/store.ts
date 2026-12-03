@@ -192,6 +192,9 @@ export interface ListQuery {
    *  a role queue member, a delegated view). Decides who sees a sent copy's Bcc list: only
    *  the sender. Absent = estate reader, shown as stored. Never caller-controlled. */
   bccViewer?: string;
+  /** The role queue address when this is a role read: the queue is the reader's own address
+   *  for this view, so it stays on deliveredTo and a to= naming it is never a Bcc probe. */
+  bccRole?: string;
   q?: string; // FTS over subject + body
   /** Inclusive lower bound on messages.date (#647). CANONICAL: the API edge has already
    *  normalized it to the exact form this column stores, which is what lets a plain string
@@ -267,6 +270,8 @@ export interface SearchQuery {
   viewer?: string;
   /** As ListQuery.bccViewer. */
   bccViewer?: string;
+  /** As ListQuery.bccRole. */
+  bccRole?: string;
   limit?: number;
   cursor?: string;
 }
@@ -1097,6 +1102,46 @@ export function viewForRecipient<T extends { direction: string; from: string; bc
   const hidden = new Set(parseRecipients(m.bcc).map((a) => a.toLowerCase()));
   for (const v of mine) hidden.delete(v);
   return { ...m, bcc: null, deliveredTo: m.deliveredTo.filter((a) => !hidden.has(a.toLowerCase())) };
+}
+
+/** The addresses that count as the reader's own for a sent copy's Bcc rules. */
+function bccOwn(q: { bccViewer?: string; bccRole?: string }): string[] {
+  return viewerList([q.bccViewer ?? "", q.bccRole ?? ""]);
+}
+
+/** A header column as ",a@b,c@d," (lower-cased, display names and angle brackets folded to
+ *  commas) so an address is matched whole, never as a substring of a longer one. */
+function headerSet(col: string): string {
+  return `(',' || replace(replace(replace(replace(lower(COALESCE(${col},'')),' ',''),'<',','),'>',','),'"','') || ',')`;
+}
+
+/** The `to=` filter for a reader who is neither the sender nor an estate reader: an address
+ *  that appears only in the Bcc list of a sent copy is not a recipient this reader may filter
+ *  on. Matches To/Cc addresses, the reader's own address and the role queue, and the sender's
+ *  own view is untouched. Returns null when no guard applies (estate read, or `to` is the
+ *  reader's own). */
+function bccToGuard(q: { bccViewer?: string; bccRole?: string; to?: string }): { sql: string; binds: unknown[] } | null {
+  const to = q.to?.trim().toLowerCase();
+  if (q.bccViewer === undefined || !to) return null;
+  const own = bccOwn(q);
+  if (own.includes(to)) return null;
+  const needle = `%,${escapeLikeMeta(to)},%`;
+  const sql =
+    `NOT (${headerSet("m.bcc_addr")} LIKE ? ESCAPE '\\' AND ${headerSet("m.to_addr")} NOT LIKE ? ESCAPE '\\' ` +
+    `AND ${headerSet("m.cc_addr")} NOT LIKE ? ESCAPE '\\' ` +
+    `AND NOT (m.direction = 'outbound' AND lower(m.from_addr) IN (${own.map(() => "?").join(", ")})))`;
+  return { sql, binds: [needle, needle, needle, ...own] };
+}
+
+/** Same rule for a hydrated summary (the semantic path filters after the vector hit). */
+function bccToHidden(m: StoredMessageSummary, q: { bccViewer?: string; bccRole?: string; to?: string }): boolean {
+  const to = q.to?.trim().toLowerCase();
+  if (q.bccViewer === undefined || !to || !m.bcc) return false;
+  const own = bccOwn(q);
+  if (own.includes(to)) return false;
+  const has = (field: string | null) => !!field && parseRecipients(field).some((a) => a.toLowerCase() === to);
+  if (!has(m.bcc) || has(m.to) || has(m.cc)) return false;
+  return !(m.direction === "outbound" && own.includes(m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase())));
 }
 
 // --- Reads (CONTRACT section 1 / section 4) ---
@@ -2567,6 +2612,11 @@ function listPredicate(
     where.push(rv.membership);
     binds.push(...rv.membershipBinds);
   }
+  const bccGuard = bccToGuard(q);
+  if (bccGuard) {
+    where.push(bccGuard.sql);
+    binds.push(...bccGuard.binds);
+  }
   if (q.from) {
     where.push("lower(m.from_addr) LIKE ? ESCAPE '\\'");
     binds.push(escapeLikePattern(q.from.toLowerCase()));
@@ -2639,7 +2689,7 @@ export async function list(env: Env, q: ListQuery): Promise<Page<StoredMessageSu
   const rows = res.results ?? [];
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
-  const items = page.map((row) => viewForRecipient(rowToSummary(row), q.bccViewer === undefined ? undefined : [q.bccViewer]));
+  const items = page.map((row) => viewForRecipient(rowToSummary(row), q.bccViewer === undefined ? undefined : bccOwn(q)));
   const last = page[page.length - 1];
   const cursor = hasMore && last ? encodeCursor(last.date, last.id) : null;
   return { items, cursor };
@@ -2879,7 +2929,7 @@ export async function folders(
 export async function search(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
   const page = await searchHits(env, q);
   if (q.bccViewer === undefined) return page;
-  const viewers = [q.bccViewer];
+  const viewers = bccOwn(q);
   return { ...page, items: page.items.map((hit) => ({ ...hit, message: viewForRecipient(hit.message, viewers) })) };
 }
 
@@ -3006,6 +3056,11 @@ async function ftsSearch(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
     where.push(rv.membership);
     binds.push(...rv.membershipBinds);
   }
+  const bccGuard = bccToGuard(q);
+  if (bccGuard) {
+    where.push(bccGuard.sql);
+    binds.push(...bccGuard.binds);
+  }
   if (q.from) {
     where.push("lower(m.from_addr) LIKE ? ESCAPE '\\'");
     binds.push(escapeLikePattern(q.from.toLowerCase()));
@@ -3100,8 +3155,21 @@ async function substrSearch(env: Env, q: SearchQuery): Promise<Page<SearchHit>> 
   // COALESCE(col,'') keeps a NULL header column from nulling the OR. Seen bind
   // (SELECT column) first, then one pattern bind per column, then recipient/cursor.
   const binds: unknown[] = [...sp.binds];
-  const orClause = cols.map((c) => `COALESCE(m.${c},'') LIKE ? ESCAPE '\\'`).join(" OR ");
-  for (let k = 0; k < cols.length; k++) binds.push(pattern);
+  // The Bcc list belongs to the sender: for any other scoped reader the Bcc column is not
+  // a searchable field, or a probe string could be walked out of it. Estate reads
+  // (bccViewer absent) search it as stored.
+  const ownBcc = q.bccViewer === undefined ? null : bccOwn(q);
+  const orClause = cols
+    .map((c) =>
+      c === "bcc_addr" && ownBcc
+        ? `(COALESCE(m.bcc_addr,'') LIKE ? ESCAPE '\\' AND m.direction = 'outbound' AND lower(m.from_addr) IN (${ownBcc.map(() => "?").join(", ")}))`
+        : `COALESCE(m.${c},'') LIKE ? ESCAPE '\\'`,
+    )
+    .join(" OR ");
+  for (const c of cols) {
+    binds.push(pattern);
+    if (c === "bcc_addr" && ownBcc) binds.push(...ownBcc);
+  }
   const where: string[] = [`(${orClause})`];
 
   // Recipient view + named lens (#350/#178/#403), the same builder as list/fts.
@@ -3111,6 +3179,11 @@ async function substrSearch(env: Env, q: SearchQuery): Promise<Page<SearchHit>> 
   if (rv.membership) {
     where.push(rv.membership);
     binds.push(...rv.membershipBinds);
+  }
+  const bccGuard = bccToGuard(q);
+  if (bccGuard) {
+    where.push(bccGuard.sql);
+    binds.push(...bccGuard.binds);
   }
   if (q.from) {
     where.push("lower(m.from_addr) LIKE ? ESCAPE '\\'");
@@ -3396,6 +3469,7 @@ async function semanticSearch(env: Env, q: SearchQuery, trace?: VectorTrace[]): 
     // is neither recipient-, sender-, nor direction-keyed, so scope the hydrated
     // summaries with the same predicates the SQL modes push down.
     if (!passesViewerScope(message, viewer, q.direction, fromFilter, accountViewer, q.lens)) continue;
+    if (bccToHidden(message, q)) continue;
     // Folder/date/attachment/seen (#354): same post-hydrate gate as the SQL modes.
     if (!passesCommonSearchFilters(message, q)) continue;
     items.push({ message, score: r.score });
