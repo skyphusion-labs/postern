@@ -54,7 +54,7 @@ function makeEnv(creds: CredRow[] = [], overrides: Record<string, unknown> = {})
           const s = sessions.find((r) => r.id_hash === id);
           if (!s) return null as T | null;
           const c = s.username === null ? undefined : credRows.find((r) => r.username === s.username);
-          return { ...s, cred_username: c?.username ?? null, cred_disabled: c ? c.disabled : null } as T;
+          return { ...s, cred_username: c?.username ?? null, cred_disabled: c ? c.disabled : null, cred_from: c ? c.from_addr : null } as T;
         }
         return null as T | null;
       },
