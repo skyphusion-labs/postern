@@ -564,3 +564,33 @@ describe("#853 the owner's marks", () => {
     ]);
   });
 });
+
+describe("#1001 the header-id read fallback honors the human-only mark", () => {
+  const IMPORT_HDR = "import-1@example.com"; // the owner's import, asked for by its header id
+  it("an agent reads the owner's import by header id and by stored id until the thread is marked, then 404 on both", async () => {
+    const s = await setup("granted");
+    // The owner's own import, inside the thread that gets marked. Stored under a derived id,
+    // with the header id kept as claimed_id.
+    const put = await store.put(s.env, {
+      messageId: IMPORT_HDR, direction: "inbound", from: "x@example.com", to: HUMAN, subject: "Re: zebraquartz invoice",
+      date: "2026-02-05T00:00:00.000Z", inReplyTo: HUMAN_MSG, references: [HUMAN_MSG], bodyText: "imported body", auth: AUTH,
+      trusted: false, deliveredTo: [HUMAN], importedBy: HUMAN,
+    }, s.ctx);
+    expect(put.stored).toBe(true);
+    const storedId = put.messageId;
+    expect(storedId).not.toBe(IMPORT_HDR);
+    expect(s.threadOf(storedId)).toBe(s.threadOf(HUMAN_MSG));
+    const byHeader = () => s.call("GET", `/api/messages/${encodeURIComponent(IMPORT_HDR)}`, { token: s.agent.token });
+    const byStored = () => s.call("GET", `/api/messages/${encodeURIComponent(storedId)}`, { token: s.agent.token });
+
+    // Before the mark both reads succeed, so the 404 below is the mark and not a wrong id.
+    expect((await byHeader()).status).toBe(200);
+    expect((await byStored()).status).toBe(200);
+
+    expect((await s.mark()).status).toBe(201);
+    expect((await byStored()).status).toBe(404);
+    expect((await byHeader()).status).toBe(404);
+    // The owner's own session still reads it by header id.
+    expect((await s.call("GET", `/api/messages/${encodeURIComponent(IMPORT_HDR)}`, { session: s.owner })).status).toBe(200);
+  });
+});
