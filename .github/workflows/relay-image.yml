@@ -56,6 +56,9 @@ on:
 permissions:
   contents: read
   packages: write
+  # #1012: build provenance (OIDC to sign, attestations to store).
+  id-token: write
+  attestations: write
 
 # A newer push to the same ref supersedes an in-flight build.
 concurrency:
@@ -140,6 +143,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./relay
@@ -155,6 +159,18 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # #1012: provenance for the pushed digest, so a consumer that pins by digest can
+      # check the digest was built by this workflow from a given commit:
+      #   gh attestation verify oci://${{ env.IMAGE }}@sha256:<digest> --repo skyphusion-labs/postern
+      # Same condition as the push. The attestation is stored in the registry beside the image.
+      - name: Attest build provenance
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
       # #543: verify the ARTIFACT. The binary must exist, start with stub inbound
       # env, bind SMTP_LISTEN, and answer a 220 greeting. No real worker, no TLS

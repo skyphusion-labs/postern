@@ -12,6 +12,18 @@ on **Python 3.14 slim** (stay current; do not pin back without cause). The image
 published to GHCR. Where a door runs is the operator's choice. Skyphusion Labs runs
 no IMAP door for anyone else.
 
+**Verify an image before you run it.** Each release image carries a build provenance
+attestation (`imap-image.yml`, #1012). Pin by digest, then check that this repository's
+workflow built that digest:
+
+```sh
+gh attestation verify oci://ghcr.io/skyphusion-labs/postern-imap@sha256:<digest> --repo skyphusion-labs/postern
+```
+
+The command exits non-zero for a digest this workflow did not build. A tag can be moved,
+so verify the digest, not the tag. The relay image (`postern-relay`) has the same
+attestation.
+
 ```mermaid
 flowchart LR
     mua[Thunderbird / iOS Mail] --> imap[postern-imap]
