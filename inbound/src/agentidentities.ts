@@ -26,6 +26,7 @@
 // delegation grants (#740 S1) through ./adminkit.
 
 import { agentCredentialAgrees, mirrorAgent, recordReadMiss } from "./principalmirror";
+import { ROUTE_TABLE } from "./routes";
 import type { BoundIdentity, IdentityCap } from "./sendidentity";
 import { sha256Hex } from "./sendidentity";
 import { displayNameProblem } from "./smtpcreds";
@@ -188,6 +189,19 @@ function requestedCaps(body: Record<string, unknown>): IdentityCap[] {
   return out;
 }
 
+/** The fields mint accepts: exactly the route table's list for this route. Any other field is
+ *  a 400 (ernst B1): mint used to ignore unknown fields, so a misspelt `ownRead` answered 201
+ *  and minted a credential that reads the whole estate. */
+const MINT_FIELDS: readonly string[] = ROUTE_TABLE.find((r) => r.id === "admin-identities-mint")?.body ?? [];
+
+function refuseUnknownFields(body: Record<string, unknown>): void {
+  for (const k of Object.keys(body)) {
+    if (!MINT_FIELDS.includes(k)) {
+      throw new AdminError(400, "E_VALIDATION_ERROR", `unknown field ${JSON.stringify(k)}: mint accepts only ${MINT_FIELDS.join(", ")}`, k);
+    }
+  }
+}
+
 /** The mint field `ownRead`: absent or false is off, true is on, anything else is a 400. */
 function requestedOwnRead(body: Record<string, unknown>, caps: IdentityCap[]): boolean {
   const v = body.ownRead;
@@ -231,6 +245,7 @@ function project(row: IdentityRow) {
 
 async function mint(request: Request, env: Env, actor: AuditActor): Promise<Response> {
   const body = await readBody(request);
+  refuseUnknownFields(body);
   const domain = requireDomain(env);
   const caps = requestedCaps(body);
   const ownRead = requestedOwnRead(body, caps);

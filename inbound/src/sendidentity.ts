@@ -161,7 +161,13 @@ export function parseRegistry(
     }
     // #987: present and anything but the literal `false` means own-address-only. An
     // unknown value (a typo, "yes", 1) therefore NARROWS: the flag fails closed.
-    if ("ownRead" in v && v.ownRead !== false) identity.ownRead = true;
+    // A misspelt KEY must not widen either (ernst B1): any key that matches "ownread" once
+    // case and punctuation are removed (ownread, own_read, OwnRead, own-read, "ownRead ")
+    // is the flag. `ownRead: false` stays the only way to leave the default, and a near-miss
+    // key beside it still narrows.
+    for (const k of Object.keys(v)) {
+      if (k.toLowerCase().replace(/[^a-z0-9]/g, "") === "ownread" && v[k] !== false) identity.ownRead = true;
+    }
     map.set(key, { identity, caps });
   }
   return map;

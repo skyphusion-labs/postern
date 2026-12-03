@@ -139,3 +139,55 @@ describe("#987 runtime identities carry the flag", () => {
     expect((await s.call("GET", "/api/whoami", m.body.token)).status).toBe(401);
   });
 });
+
+describe("#987 B1: a misspelt flag name never widens (ernst)", () => {
+  for (const key of ["ownread", "own_read", "OwnRead", "own-read", "ownRead "]) {
+    it(`registry key ${JSON.stringify(key)} narrows like ownRead`, async () => {
+      const s = await setup({ [key]: true });
+      expect((await s.call("GET", "/api/whoami", REG)).body.identityScope).toEqual({ kind: "member", addresses: [AGENT] });
+      expect((await s.call("GET", "/api/messages/theirs@x", REG)).status).toBe(404);
+      expect((await s.call("GET", "/api/messages/mine@x", REG)).status).toBe(200);
+    });
+  }
+  it("a near-miss key beside ownRead:false still narrows; ownRead:false alone leaves the default", async () => {
+    const both = await setup({ ownRead: false, own_read: true });
+    expect((await both.call("GET", "/api/messages/theirs@x", REG)).status).toBe(404);
+    const off = await setup({ ownRead: false });
+    expect((await off.call("GET", "/api/messages/theirs@x", REG)).status).toBe(200);
+  });
+  for (const body of [{ ownread: true }, { own_read: true }, { OwnRead: true }, { "own-read": true }, { ownRead: true, extra: 1 }]) {
+    it(`mint with ${JSON.stringify(body)} is 400 and leaves no row`, async () => {
+      const s = await setup({});
+      const m = await s.call("POST", "/api/admin/identities", ADMIN, { from: AGENT, scopes: ["read"], ...body });
+      expect(m.status, m.text).toBe(400);
+      expect(m.text).not.toContain("token");
+      expect((s.raw.prepare("SELECT COUNT(*) AS n FROM agent_identities").get() as { n: number }).n).toBe(0);
+    });
+  }
+  it("CONTROL: every field the route table lists still mints", async () => {
+    const s = await setup({});
+    const m = await s.call("POST", "/api/admin/identities", ADMIN, { from: AGENT, scopes: ["read"], ownRead: true, displayName: "Canary", label: "inbound-canary" });
+    expect(m.status, m.text).toBe(201);
+    expect(m.body.ownRead).toBe(true);
+  });
+});
+
+describe("#987 the narrowing also covers attachments, folders and countOnly (ernst N2)", () => {
+  it("the other address: attachment 404 identical to an unknown id, countOnly 0, folders carry only its own", async () => {
+    const s = await setup({ ownRead: true });
+    s.raw.prepare("INSERT INTO attachments (message_id, filename, mime, size, r2_key) VALUES (?, ?, ?, ?, ?)").run("theirs@x", "a.pdf", "application/pdf", 3, "k/theirs/0");
+    s.raw.prepare("INSERT INTO attachments (message_id, filename, mime, size, r2_key) VALUES (?, ?, ?, ?, ?)").run("mine@x", "b.pdf", "application/pdf", 3, "k/mine/0");
+    const att = await s.call("GET", "/api/messages/theirs@x/attachments/0", REG);
+    const unknown = await s.call("GET", "/api/messages/never@x/attachments/0", REG);
+    expect(att.status).toBe(404);
+    expect(att.text).toBe(unknown.text);
+    const count = await s.call("GET", `/api/messages?countOnly=1&to=${encodeURIComponent(OTHER)}`, REG);
+    expect(count.body.total).toBe(0);
+    expect((await s.call("GET", "/api/messages?countOnly=1", REG)).body.total).toBe(1);
+    const folders = await s.call("GET", `/api/folders?to=${encodeURIComponent(OTHER)}`, REG);
+    expect(folders.body.identityScope).toEqual({ kind: "member", addresses: [AGENT] });
+    // CONTROL: the admin credential sees both addresses through the same routes
+    expect((await s.call("GET", "/api/messages?countOnly=1", ADMIN)).body.total).toBe(2);
+    expect((await s.call("GET", "/api/messages/theirs@x/attachments/0", ADMIN)).status).not.toBe(404);
+  });
+});
