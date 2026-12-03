@@ -41,19 +41,22 @@ plus \\Seen only (no delete, no flags, no APPEND, no COPY/MOVE).
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from zope.interface import implementer
 
 from twisted.mail import imap4
 
 from .breaker import breaker_for
-from .client import PosternClient, PosternError
+from .client import PosternAuthError, PosternClient, PosternError
 from .config import ROLE_FOLDER_PREFIX, USER_TOKEN_MODES, Config, role_folder_name, SERVICE_TOKEN_MODES
 from .mailbox import PosternMailbox
 from .roles import viewer_roles
 from .measure import Meter
+
+_log = logging.getLogger(__name__)
 
 _DURABLE_FOLDERS = ("archive", "trash", "junk", "drafts")
 
@@ -380,9 +383,18 @@ class PosternAccount:
         # IMAP username is free text and is never an identity, and no door-held service
         # token is ever paired with the user's.
         self._user_token_mode = cfg.auth_mode in USER_TOKEN_MODES
+        # #1008: native door login. `token` is a short-lived DOOR CREDENTIAL, the Worker knows
+        # whose it is, and `identity` is the address it returned. Every call presents that
+        # credential; drafts and import use the bound routes; no service token exists.
+        self._door = cfg.door_login
+        # Set by the server after login (T8): called, from any thread, when the Worker says
+        # this door credential is no longer valid.
+        self.on_credential_lost: Optional[Callable[[], None]] = None
         self._identity = identity
-        self._per_account = cfg.viewer_mode == "per_account"
-        if self._per_account and self._user_token_mode:
+        # A door credential is always one human: the viewer is the identity whatever the
+        # configured viewer mode says, never derived from the login text.
+        self._per_account = cfg.viewer_mode == "per_account" or self._door
+        if self._per_account and (self._user_token_mode or self._door):
             # The Worker's answer for the presented token, or NONE: a token with no bound
             # identity gets no viewer, so LIST and SELECT answer as they do for an
             # underivable viewer. The IMAP username is free text and never a viewer here.
@@ -432,6 +444,16 @@ class PosternAccount:
         self._draft_revisions: set = set()
 
     def _client(self) -> PosternClient:
+        if self._door:
+            return PosternClient(
+                self._cfg.api_url,
+                self._token,
+                timeout=self._cfg.api_timeout,
+                meter=self._meter,
+                breaker=self._breaker,
+                bound=True,
+                on_unauthorized=self._credential_lost,
+            )
         return PosternClient(
             self._cfg.api_url,
             self._token,
@@ -440,7 +462,14 @@ class PosternAccount:
             breaker=self._breaker,
         )
 
+    def _credential_lost(self) -> None:
+        hook = self.on_credential_lost
+        if hook is not None:
+            hook()
+
     def _delete_client(self) -> Optional[PosternClient]:
+        if self._door:
+            return self._client()  # the credential's own delete cap; the Worker keeps the trash rule
         if self._user_token_mode:
             return None  # hard delete (EXPUNGE) is not offered in token and fixed mode
         delete_token = self._cfg.service_delete_token
@@ -463,8 +492,8 @@ class PosternAccount:
         (AppendRejectedError), never silently reusing a read-scoped token that
         would just 403 at the worker anyway.
         """
-        if self._user_token_mode:
-            return self._client()  # the user's own token; the Worker decides its scope
+        if self._user_token_mode or self._door:
+            return self._client()  # the user's own credential; the Worker decides its scope
         imap_token = self._cfg.service_imap_token
         if not imap_token:
             return None
@@ -503,7 +532,7 @@ class PosternAccount:
         One line, no CR/LF: this text reaches an IMAP tagged NO (see
         tests/test_error_passthrough.py on why the wire shape matters).
         """
-        if self._cfg.service_imap_token:
+        if self._door or self._cfg.service_imap_token:
             return None
         if self._cfg.auth_mode not in SERVICE_TOKEN_MODES:
             return None
@@ -529,12 +558,35 @@ class PosternAccount:
             # the imap-scoped service token, and a process-wide cache filled with one
             # session's token must never serve another session. No fetch, no folders.
             self._role_folders_cache = {}
+        if self._role_folders_cache is None and self._door:
+            self._role_folders_cache = self._door_role_folders()
         if self._role_folders_cache is None:
             self._role_folders_cache = role_folders_for(
                 self._viewer if self._per_account else None,
                 viewer_roles(self._cfg, self._imap_client()),
             )
         return self._role_folders_cache
+
+    def _door_role_folders(self) -> Dict[str, _Folder]:
+        """Role queues for a door credential: the Worker's own answer for THIS credential.
+
+        GET /api/whoami lists the queues the credential's address belongs to (roleQueues),
+        read with the credential itself, so nothing is held door-side and nothing is shared
+        between sessions. A failure yields no queues, loudly (fail closed, as roles.py does).
+        """
+        if self._viewer is None:
+            return {}
+        try:
+            queues = self._client().whoami().get("roleQueues")
+        except PosternAuthError:
+            raise
+        except PosternError as exc:
+            _log.warning("postern-imap: role queues unavailable for a door login: %s", exc)
+            return {}
+        if not isinstance(queues, list):
+            return {}
+        members = {q: (self._viewer,) for q in queues if isinstance(q, str) and q}
+        return role_folders_for(self._viewer, members)
 
     @property
     def _role_folders(self) -> Dict[str, _Folder]:
@@ -556,7 +608,7 @@ class PosternAccount:
         token-mode username set to the mailbox address); otherwise None, and
         Drafts/import fail closed with an honest error rather than guessing.
         """
-        if self._user_token_mode:
+        if self._user_token_mode or self._door:
             # Whoever the Worker says the presented token is; None (so Drafts and APPEND
             # refuse) for a token with no bound identity. Never the login text.
             return self._identity
@@ -581,7 +633,7 @@ class PosternAccount:
         delete_enabled = (
             folder.delete_writable
             and not self._user_token_mode
-            and self._cfg.service_delete_token is not None
+            and (self._door or self._cfg.service_delete_token is not None)
         )
         # Built once and handed to both the IMAP-service seam (drafts/import) and the
         # organize seam (seen/flags/move): one token, one breaker, one object.
