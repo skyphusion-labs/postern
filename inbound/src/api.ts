@@ -14,7 +14,7 @@
 
 import PostalMime from "postal-mime";
 import * as store from "./store";
-import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, type ParsedInbound } from "./ingest";
+import { cleanBody, htmlToText, ingest, messageDate, normalizeMessageId, singleFromAddress, type ParsedInbound } from "./ingest";
 import { toArrayBuffer } from "./headers";
 import {
   send,
@@ -2181,7 +2181,15 @@ async function handleImapImport(
   const header = (name: string): string =>
     parsed.headers.find((h) => h.key.toLowerCase() === name)?.value ?? "";
   const from = header("from").trim();
-  const fromAddress = bareAddress(from);
+  // Import accepts only the caller's own From: one mailbox, whose address is the identity.
+  // A From that is not exactly one mailbox (two addresses, a group, a comment or quoted
+  // string around a second address, a control character) is a 400, not a guess.
+  const fromAddress = singleFromAddress(from);
+  if (folder === "sent") {
+    if (/[\u0000-\u001f\u007f]/.test(from) || fromAddress === null) {
+      throw new MailboxError("E_VALIDATION_ERROR", "Sent APPEND From must be one mailbox");
+    }
+  }
   const outbound = folder === "sent" || fromAddress === identity;
   if (folder === "sent" && fromAddress !== identity) {
     throw new MailboxError("E_IDENTITY_MISMATCH", "Sent APPEND From must equal identity", 403);
@@ -2238,11 +2246,6 @@ async function handleImapImport(
   // operator-scoped door token, so there is no member to scope the placement to.
   if (mailbox) await store.moveMessages(env, [result.messageId], mailbox, "estate");
   return json({ ok: true, ...result, mailbox }, result.stored ? 201 : 200);
-}
-
-function bareAddress(value: string): string {
-  const angle = /<([^<>]+)>/.exec(value);
-  return (angle?.[1] ?? value.split(",")[0] ?? "").trim().toLowerCase();
 }
 
 // Email shape check (linear, no ReDoS) mirroring mailbox.ts, used to validate a

@@ -1291,23 +1291,51 @@ function organizeAuditStatements(audit: OrganizeAudit, ids: readonly string[]): 
   });
 }
 
-/** The bare, lower-cased address of a From column: what sits inside <angle brackets> when the
- *  header carries a display name, else the whole value. An imported Sent copy keeps the header as
- *  written, so "Alice <alice@x>" and "alice@x" are the same sender (postern#996). The address is
- *  data, compared whole, never a LIKE pattern. */
-function fromAddrSql(col: string): string {
-  return `lower(trim(CASE WHEN instr(${col}, '<') > 0 AND instr(${col}, '>') > instr(${col}, '<') ` +
-    `THEN substr(${col}, instr(${col}, '<') + 1, instr(${col}, '>') - instr(${col}, '<') - 1) ELSE ${col} END))`;
+/** The characters trimmed from around a From address, in SQL and in JS alike: space, tab, LF, CR
+ *  and NBSP. ONE set, so the two forms below cannot disagree about it. */
+const FROM_TRIM_JS = " \t\n\r\u00a0";
+const FROM_TRIM_SQL = "' ' || char(9, 10, 13, 160)";
+
+/** The bare, lower-cased address of a From column. An imported Sent copy keeps the header as
+ *  written, so "Alice <alice@x>" and "alice@x" are the same sender (postern#996). Exactly one
+ *  mailbox is read: a bare address, or one <angle-bracket> pair that ends the value. A value with
+ *  a NUL byte, more than one bracket pair, or text after the closing bracket reads as NO address
+ *  (''), so it is nobody's Sent copy. The address is data, compared whole, never a LIKE pattern.
+ *  bareFromLower is the JS twin; a test runs both on the same inputs. */
+export function fromAddrSql(col: string): string {
+  const lt = `instr(${col}, '<')`;
+  const gt = `instr(${col}, '>')`;
+  const count = (ch: string) => `(length(${col}) - length(replace(${col}, '${ch}', '')))`;
+  return (
+    `lower(CASE ` +
+    `WHEN instr(CAST(${col} AS BLOB), x'00') > 0 THEN '' ` +
+    `WHEN ${lt} = 0 AND ${gt} = 0 THEN trim(${col}, ${FROM_TRIM_SQL}) ` +
+    `WHEN ${count("<")} = 1 AND ${count(">")} = 1 AND ${gt} > ${lt} ` +
+    `AND trim(substr(${col}, ${gt} + 1), ${FROM_TRIM_SQL}) = '' ` +
+    `THEN trim(substr(${col}, ${lt} + 1, ${gt} - ${lt} - 1), ${FROM_TRIM_SQL}) ` +
+    `ELSE '' END)`
+  );
 }
 
-/** The bare address of a From value, folded the way SQLite lower() folds (ASCII only): the
- *  address inside <angle brackets> when there is a display name, else the whole value. The JS
- *  twin of fromAddrSql (postern#996). */
-function bareFromLower(from: string): string {
+function trimFrom(v: string): string {
+  let i = 0;
+  let j = v.length;
+  while (i < j && FROM_TRIM_JS.includes(v[i])) i++;
+  while (j > i && FROM_TRIM_JS.includes(v[j - 1])) j--;
+  return v.slice(i, j);
+}
+
+/** The JS twin of fromAddrSql, folded the way SQLite lower() folds (ASCII only). */
+export function bareFromLower(from: string): string {
+  if (from.includes("\u0000")) return "";
   const lt = from.indexOf("<");
   const gt = from.indexOf(">");
-  const bare = lt >= 0 && gt > lt ? from.slice(lt + 1, gt) : from;
-  return bare.trim().replace(/[A-Z]+/g, (c) => c.toLowerCase());
+  let bare: string;
+  if (lt < 0 && gt < 0) bare = trimFrom(from);
+  else if (from.split("<").length === 2 && from.split(">").length === 2 && gt > lt && trimFrom(from.slice(gt + 1)) === "") {
+    bare = trimFrom(from.slice(lt + 1, gt));
+  } else return "";
+  return bare.replace(/[A-Z]+/g, (c) => c.toLowerCase());
 }
 
 /** "delivered to V, or authored by V" for ANY address in the scope (#425). Authored
