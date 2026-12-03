@@ -64,6 +64,7 @@ import { handleSelfService } from "./selfservice";
 // be an if-chain further down this file, which is precisely the knowledge every client
 // had to re-derive by reading this source once and then never re-check.
 import { ROUTE_SCOPES, requiredScope, scopeSatisfies, type RouteScope } from "./routes";
+import { resolveHumanBearer } from "./humancred";
 import {
   handleSession,
   resolveSession,
@@ -618,7 +619,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         // ["imap","organize"] here because scopeSatisfies grants organize to imap (#685),
         // which a naive echo of the token's own name would get wrong.
         capabilities: ROUTE_SCOPES.filter((scope) => authorize(resolution, scope)),
-        via: resolution.viaSession ? "session" : "bearer",
+        via: resolution.viaSession ? "session" : resolution.humanCred === "door" ? "door" : resolution.humanCred === "token" ? "token" : "bearer",
       });
     }
 
@@ -707,7 +708,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       // role rail would add a concept without adding reach. This response is a
       // convenience projection, never the authorization: every role read is checked
       // again at its own route against the same membership map.
-      const roles = resolution.viaSession ? rolesForViewer(env, viewer) : [];
+      const roles = resolution.viaSession || isHuman(resolution) ? rolesForViewer(env, viewer) : [];
       // The unread counts are narrowed by the SAME bound identity the mail routes use, so
       // they carry the same scope statement (#717). `boundViewer`, never the caller's own
       // `to=`: this field reports what the SERVER imposed, and a caller's filter is a fact
@@ -1194,7 +1195,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       // the difference is correct, which is why it is stated here and not inherited. A static
       // delete or both token has no bound identity and is estate by construction.
       const deleteScope =
-        resolution.viaSession && resolution.identity ? [resolution.identity.from] : undefined;
+        (resolution.viaSession || isHuman(resolution)) && resolution.identity ? [resolution.identity.from] : undefined;
       // The 404 below is ONE body, scope statement included, for "withheld" and "absent", so
       // nothing says a message exists. "Not in the trash" is NOT part of that answer any more
       // (#745): it is its own refusal, and is reachable only for the caller's own mail.
@@ -1443,7 +1444,7 @@ async function agentGuardOf(
   reach: MessageReadScope | store.AccessScope | undefined,
   exact = false,
 ): Promise<store.AgentGuard | undefined> {
-  if (resolution.viaSession || !resolution.identity) return undefined;
+  if (resolution.viaSession || (isHuman(resolution) && !isHumanToken(resolution)) || !resolution.identity) return undefined;
   // The short-circuit: no active mark anywhere means nothing to hide, so no predicate.
   // Every agent route asks this once (each takes one guard), so it is one probe a request.
   if (!(await store.anyActiveExclusion(env))) return undefined;
@@ -1460,7 +1461,7 @@ async function agentGuardOf(
  *  itself is not an address, so the owner's marked mail drops out unless one of these
  *  reaches it. */
 async function readGuardOf(env: Env, resolution: AuthResolution, to?: string | null): Promise<store.AgentGuard | undefined> {
-  if (resolution.viaSession || !resolution.identity) return undefined;
+  if (resolution.viaSession || (isHuman(resolution) && !isHumanToken(resolution)) || !resolution.identity) return undefined;
   const own = resolution.identity.from.trim().toLowerCase();
   const held = [own, ...rolesForViewer(env, own), ...(await delegationsOf(env, resolution)).read];
   // A list, search or folders `to=` naming one of these addresses reads THAT mailbox, as its
@@ -1484,7 +1485,7 @@ function writeReadScope(env: Env, resolution: AuthResolution): MessageReadScope 
  *  (#544). Send-only registry tokens stay send-only (403 on list/search). */
 function boundReadMember(resolution: AuthResolution): string | undefined {
   if (!resolution.identity) return undefined;
-  if (resolution.viaSession) return resolution.identity.from;
+  if (resolution.viaSession || isHuman(resolution)) return resolution.identity.from;
   if (resolution.caps?.includes("read")) return resolution.identity.from;
   return undefined;
 }
@@ -1513,8 +1514,9 @@ function boundReadMember(resolution: AuthResolution): string | undefined {
  * by the same route it always did, so there is exactly one estate-read code path.
  */
 function agentEstateRead(env: Env, resolution: AuthResolution): boolean {
-  // A human in a browser keeps today's scope: itself plus its role queues (#425 / #404).
-  if (resolution.viaSession) return false;
+  // A human, by cookie, token or door login, keeps today's scope: itself plus its role
+  // queues (#425 / #404). The `kind` test is what stops a human Bearer reading the estate.
+  if (resolution.viaSession || isHuman(resolution)) return false;
   // No bound identity is a static token, already estate by construction.
   if (!resolution.identity) return false;
   // #987: an identity carrying the own-address-only flag never reads the estate, whatever
@@ -2577,6 +2579,12 @@ interface AuthResolution extends TokenResolution {
    *  a session minted before migration 0020. Carried for #740 S5; it authorizes nothing. */
   principalId?: string | null;
   viaSession?: boolean;
+  /** WHO is calling, apart from HOW it arrived (#1008, TM T3): "human" is set only for a
+   *  webmail session, a human API token, or an IMAP door credential, and by nothing else.
+   *  `viaSession` stays "arrived by cookie" (CSRF, self-service, password change). */
+  kind?: "human";
+  /** Which human credential: the cookie session, a door credential, or a personal token. */
+  humanCred?: "session" | "door" | "token";
   csrfHash?: string;
   /** #986: a stable string naming WHICH credential this is, derived by the server and never
    *  taken from the request: a runtime identity id, the sha256 of a presented token, or a
@@ -2607,8 +2615,22 @@ async function resolveCookieAuth(request: Request, env: Env): Promise<AuthResolu
     principalId: session.principalId,
     ...(session.principalId ? { credential: `s:${session.principalId}` } : {}),
     viaSession: true,
+    kind: "human",
+    humanCred: "session",
     csrfHash: session.csrfHash,
   };
+}
+
+/** A human, by whichever credential. Decides WHOSE mail a call reads and deletes (TM T1,
+ *  T2); never how it arrived, which is `viaSession` and stays for the cookie-only rules. */
+function isHuman(resolution: AuthResolution): boolean {
+  return resolution.kind === "human";
+}
+
+/** A human acting through a personal API token. Honours the human-only exclusion like an
+ *  agent does (#853, ruled D1); the cookie session and the door login are the human. */
+function isHumanToken(resolution: AuthResolution): boolean {
+  return resolution.kind === "human" && resolution.humanCred === "token";
 }
 
 /** WHOSE mail a read is bound to for list/search (#417 / #544).
@@ -2793,6 +2815,24 @@ async function resolveToken(request: Request, env: Env): Promise<AuthResolution 
   if (runtime) {
     const scope: Scope = runtime.caps.includes("send") ? "send" : "read";
     return { scope, identity: runtime.identity, caps: [...runtime.caps], identityId: runtime.id, credential: `i:${runtime.id}` };
+  }
+  //   4. A HUMAN's bearer value (#1008): a personal API token or an IMAP door credential,
+  //      told apart by prefix before any query. Consulted LAST, so steps 1 to 3 resolve
+  //      byte-for-byte as before. Same kill switch as the cookie: only an explicit native
+  //      backend honours it. Read on every request with no cache.
+  if (webmailAuthBackend(env) === "native") {
+    const human = await resolveHumanBearer(env, got, allowedDomain);
+    if (human) {
+      return {
+        scope: "read",
+        identity: human.identity,
+        caps: [...human.caps],
+        principalId: human.principalId,
+        kind: "human",
+        humanCred: human.humanCred,
+        credential: `k:${human.credentialId}`,
+      };
+    }
   }
   return null;
 }
