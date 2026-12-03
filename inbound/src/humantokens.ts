@@ -262,8 +262,10 @@ async function rotate(request: Request, env: Env, principalId: string, id: strin
   const revoke = env.DB.prepare("UPDATE credentials SET revoked_at = ? WHERE id = ? AND principal_id = ? AND revoked_at IS NULL").bind(now, id, principalId);
   const insert = env.DB.prepare(
     "INSERT INTO credentials (id, principal_id, type, lookup, secret, caps, protocols, label, created_at, expires_at) " +
-      "SELECT ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE id = ? AND revoked_at = ?)",
-  ).bind(newId, principalId, HUMAN_TOKEN_TYPE, await sha256Hex(value), old.caps, old.label, now, expiresAt, id, now);
+      // changes() is the preceding revoke: it must have ended exactly the old row. Two rotates of
+      // one token in one millisecond cannot both insert (the second revoke changes nothing).
+      "SELECT ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ? WHERE changes() = 1",
+  ).bind(newId, principalId, HUMAN_TOKEN_TYPE, await sha256Hex(value), old.caps, old.label, now, expiresAt);
   const audit = auditStatement(
     env,
     now,
@@ -295,9 +297,14 @@ async function revoke(env: Env, principalId: string, id: string, actor: AuditAct
 async function revokeAll(env: Env, principalId: string, actor: AuditActor): Promise<Response> {
   const now = new Date().toISOString();
   const update = env.DB.prepare("UPDATE credentials SET revoked_at = ? WHERE principal_id = ? AND type = ? AND revoked_at IS NULL").bind(now, principalId, HUMAN_TOKEN_TYPE);
-  const results = await env.DB.batch([update]);
+  // The audit row is in the SAME batch as the update, so the revoke never lands without it.
+  // Its count is what the update changed, read in the statement itself.
+  const audit = env.DB.prepare(
+    "INSERT INTO audit_log (at, actor_kind, actor_id, action, target_kind, target_id, outcome, detail) " +
+      "SELECT ?, ?, ?, 'token.revoke_all', NULL, NULL, 'ok', json_object('count', changes())",
+  ).bind(now, actor.kind, actor.id);
+  const results = await env.DB.batch([update, audit]);
   const count = results[0]?.meta?.changes ?? 0;
-  await auditStatement(env, now, { action: "token.revoke_all", outcome: "ok", detail: { count } }, undefined, actor).run();
   return json({ ok: true, revoked: count });
 }
 
