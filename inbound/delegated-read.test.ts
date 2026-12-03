@@ -93,6 +93,7 @@ const SUBROUTE_PROBES: Record<string, (s: S, token: string, id: string) => Promi
     (await s.call("GET", `/api/messages/${encodeURIComponent(id)}/attachments/0`, t)).status === 200,
 };
 const NOT_MAIL: Record<string, string> = {
+  "door-logout": "#1008: a door credential revokes itself; it reads no mail",
   "self-delegation-grantees": "#740 S5: the roster of live agent identities a human may grant to (id, name, From); it is not stored mail, so no read scope narrows it",
   "self-delegations-list": "#740 S5: the delegation grants on the session's own address; grant records, not stored mail, always pinned to that one address",
   "self-delegations-grant": "#740 S5: a POST that makes a grant on the session's own address; a write of a grant record, not a read of mail",
