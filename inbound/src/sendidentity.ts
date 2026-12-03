@@ -44,6 +44,12 @@ export type IdentityCap = "read" | "send" | "organize";
 export interface BoundIdentity {
   from: string;
   displayName?: string;
+  /**
+   * "Own address only" read (#987). When true, this credential's reads stay on its own
+   * address (plus its role queues) even where AGENT_READ_SCOPE is unset or `estate`. It
+   * only ever NARROWS, is additive, and the default (absent) changes nothing.
+   */
+  ownRead?: true;
 }
 
 /**
@@ -152,6 +158,15 @@ export function parseRegistry(
     const identity: BoundIdentity = { from };
     if (typeof v.displayName === "string" && v.displayName.trim() !== "") {
       identity.displayName = v.displayName.trim();
+    }
+    // #987: present and anything but the literal `false` means own-address-only. An
+    // unknown value (a typo, "yes", 1) therefore NARROWS: the flag fails closed.
+    // A misspelt KEY must not widen either (ernst B1): any key that matches "ownread" once
+    // case and punctuation are removed (ownread, own_read, OwnRead, own-read, "ownRead ")
+    // is the flag. `ownRead: false` stays the only way to leave the default, and a near-miss
+    // key beside it still narrows.
+    for (const k of Object.keys(v)) {
+      if (k.toLowerCase().replace(/[^a-z0-9]/g, "") === "ownread" && v[k] !== false) identity.ownRead = true;
     }
     map.set(key, { identity, caps });
   }

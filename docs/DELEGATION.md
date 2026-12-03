@@ -108,6 +108,11 @@ changes for them.
 | `granted` | its own address, the role queues it is on, and every address it holds an active grant on. |
 | anything else | `granted` (fail closed), and the Worker logs a config error once per value. Values are exact: `Granted` and the empty string are unknown values. |
 
+Independently of this flag, one credential can be pinned to its own address: a runtime
+identity minted with `ownRead: true`, or a registry entry carrying `"ownRead": true`
+(SEND-IDENTITIES.md section 10). It narrows that credential even where the flag is unset
+or `estate`.
+
 The installer writes `granted` on a NEW install, next to `WEBMAIL_AUTH_BACKEND`. It never
 adds the flag on `upgrade`, and `--adopt` carries the live value (or its absence) over.
 

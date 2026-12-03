@@ -319,7 +319,7 @@
       "match": "exact",
       "scope": "admin",
       "auth": "bearer",
-      "note": "scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)"
+      "note": "ownRead:true (needs the read scope) keeps its reads on its own address even under an unset or estate AGENT_READ_SCOPE (#987); scopes from read|send|organize; anything else (delete, imap, admin, both, a typo) is 400, never stripped. Returns the token ONCE (201); it is never retrievable again and only its sha256 is stored. Authenticates on the next request, no deploy. Audited (identity.mint)"
     },
     {
       "id": "admin-identity-revoke",
