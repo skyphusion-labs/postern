@@ -1630,7 +1630,7 @@ class AccountTest(unittest.TestCase):
         self.cfg = Config(api_url="https://x", auth_mode="token", api_timeout=5.0)
         self.cfg_delete = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             service_delete_token="del",
         )

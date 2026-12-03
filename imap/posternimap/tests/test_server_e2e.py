@@ -75,7 +75,10 @@ def _patched_factory(cfg, transport):
 
     factory = PosternIMAPFactory.__new__(PosternIMAPFactory)
     factory._cfg = cfg
-    factory._portal = build_portal(cfg, verify=verify)
+    if cfg.auth_mode == "token":
+        factory._portal = build_portal(cfg, verify=verify)
+    else:  # a service-token mode: the fixture's door-held tokens are only used there
+        factory._portal = build_portal(cfg, authenticate=lambda u, p: p == transport.expected_token)
     return factory, (
         account_mod.PosternAccount,
         "_client",
@@ -284,7 +287,7 @@ class ServerE2ETest(twisted_unittest.TestCase):
     def test_select_announces_deleted_when_delete_token_configured(self):
         cfg = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             imap_poll_seconds=0,
             service_delete_token="del",
@@ -314,10 +317,11 @@ class ServerE2ETest(twisted_unittest.TestCase):
         # Apple Mail deletes by COPY to Trash, not in-place EXPUNGE (#278).
         cfg = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             imap_poll_seconds=0,
             service_delete_token="tok",
+            service_imap_token="tok",
         )
         factory, restore = _patched_factory(cfg, self.transport)
         port = reactor.listenTCP(0, factory, interface="127.0.0.1")
@@ -451,7 +455,7 @@ class ServerE2ETest(twisted_unittest.TestCase):
 
         cfg = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             imap_poll_seconds=0,
             service_imap_token="tok",
@@ -909,7 +913,7 @@ class ServerErrorPathE2ETest(twisted_unittest.TestCase):
         transport = ErrorTransport(status=status)
         cfg = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             imap_poll_seconds=0,
             service_imap_token=service_imap_token,
@@ -1990,10 +1994,11 @@ class ServerMoveRFC6851E2ETest(twisted_unittest.TestCase):
         self.transport = FakeTransport(self.msgs, expected_token="tok", page_size=50)
         self.cfg = Config(
             api_url="https://x",
-            auth_mode="token",
+            auth_mode="native", service_token="tok",
             api_timeout=5.0,
             imap_poll_seconds=0,
             service_delete_token="tok",
+            service_imap_token="tok",
         )
         self.factory, self._restore = _patched_factory(self.cfg, self.transport)
         self.port = reactor.listenTCP(0, self.factory, interface="127.0.0.1")

@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .client import PosternAuthError, PosternClient, PosternError, _HttpTransport
-from .config import SERVICE_TOKEN_MODES, Config, ConfigError, normalize_pin_sha256
+from .config import SERVICE_TOKEN_MODES, USER_TOKEN_MODES, Config, ConfigError, normalize_pin_sha256
 
 # An authenticator validates a (username, password) login for the service-token
 # modes. True = authenticated, False = bad credential. It MAY raise
@@ -63,6 +63,10 @@ class Identity:
 
     username: str
     token: str
+    # The address the Worker binds the presented token to (token / fixed modes), or the
+    # operator-set POSTERN_IMAP_TOKEN_IDENTITY for an unbound token, else None. The door
+    # acts for THIS and never for the IMAP username, which is free text.
+    identity: Optional[str] = None
 
 
 class AuthError(Exception):
@@ -82,6 +86,28 @@ def _const_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def _bound_identity(
+    cfg: Config, token: str, whoami: Optional[Callable[[str], Optional[str]]]
+) -> Optional[str]:
+    """The identity the door acts for in token / fixed mode (never the IMAP username).
+
+    The Worker's answer for the presented token. A token with no bound identity (a
+    static estate token) gets the operator-set POSTERN_IMAP_TOKEN_IDENTITY, else none.
+    A 401 here is a bad credential; any other failure is a backend fault, so the login
+    fails closed either way rather than falling back to the label.
+    """
+    if whoami is None:
+        return cfg.token_identity
+    try:
+        bound = whoami(token)
+    except PosternAuthError as exc:
+        raise AuthError("Postern API rejected the token") from exc
+    except PosternError as exc:
+        raise AuthBackendError(f"whoami unreachable: {exc}") from exc
+    bound = (bound or "").strip().lower() or None
+    return bound if bound is not None else cfg.token_identity
+
+
 def resolve_token(
     cfg: Config,
     username: str,
@@ -89,6 +115,7 @@ def resolve_token(
     *,
     verify: Optional["TokenVerifier"] = None,
     authenticate: Optional[Authenticator] = None,
+    whoami: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Identity:
     """Map an IMAP (username, password) to a Postern Identity, or raise AuthError.
 
@@ -118,7 +145,7 @@ def resolve_token(
         token = cfg.fixed_token
         if verify is not None and not verify(token):
             raise AuthError("Postern API rejected the token")
-        return Identity(username=username, token=token)
+        return Identity(username=username, token=token, identity=_bound_identity(cfg, token, whoami))
 
     if cfg.auth_mode in SERVICE_TOKEN_MODES:
         # Step 1: authenticate the USER against the backend.
@@ -143,7 +170,7 @@ def resolve_token(
     token = password
     if verify is not None and not verify(token):
         raise AuthError("Postern API rejected the token")
-    return Identity(username=username, token=token)
+    return Identity(username=username, token=token, identity=_bound_identity(cfg, token, whoami))
 
 
 class TokenVerifier:
@@ -433,11 +460,23 @@ def build_authenticator(cfg: Config) -> Authenticator:
 # only running the server (or the integration test) pulls it in.
 
 
+def _whoami_for(cfg: Config) -> Callable[[str], Optional[str]]:
+    """Production whoami: ask the Worker what the presented token is bound to."""
+
+    def ask(token: str) -> Optional[str]:
+        data = PosternClient(cfg.api_url, token, timeout=cfg.api_timeout).whoami()
+        ident = data.get("identity")
+        return ident if isinstance(ident, str) else None
+
+    return ask
+
+
 def build_portal(
     cfg: Config,
     verify: Optional[TokenVerifier] = None,
     authenticate: Optional[Authenticator] = None,
     throttle=None,
+    whoami: Optional[Callable[[str], Optional[str]]] = None,
 ):
     """Build a twisted.cred Portal whose login() yields an IMAP IAccount.
 
@@ -458,6 +497,10 @@ def build_portal(
     from .threaded import ThreadedAccount, in_pool
     from .throttle import build_throttle, throttle_account
 
+    # Production (no injected verifier) asks the Worker what the presented token is bound
+    # to; a test that injects `verify` supplies its own `whoami` or none.
+    if whoami is None and verify is None and cfg.auth_mode in USER_TOKEN_MODES:
+        whoami = _whoami_for(cfg)
     if cfg.auth_mode in SERVICE_TOKEN_MODES:
         if authenticate is None:
             authenticate = build_authenticator(cfg)
@@ -505,7 +548,8 @@ def build_portal(
             # callFromThread, so keeping them here preserves the single-threaded
             # semantics the lockout invariants were written against.
             d = in_pool(
-                resolve_token, cfg, username, password, verify=verify, authenticate=authenticate
+                resolve_token, cfg, username, password,
+                verify=verify, authenticate=authenticate, whoami=whoami,
             )
 
             def _ok(identity):
@@ -538,7 +582,9 @@ def build_portal(
         def requestAvatar(self, avatar_id, mind, *interfaces):
             if imap4.IAccount not in interfaces:
                 raise NotImplementedError("postern-imap only serves IMAP accounts")
-            account = PosternAccount(cfg, avatar_id.username, avatar_id.token)
+            account = PosternAccount(
+                cfg, avatar_id.username, avatar_id.token, identity=avatar_id.identity
+            )
             # #416: this is the ONE place the threaded shell is installed. The account
             # and its mailboxes stay plain synchronous objects everywhere else (their
             # own suites drive them directly); production gets the shell that runs the
