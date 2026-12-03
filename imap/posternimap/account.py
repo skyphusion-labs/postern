@@ -386,7 +386,12 @@ class PosternAccount:
         # #1008: native door login. `token` is a short-lived DOOR CREDENTIAL, the Worker knows
         # whose it is, and `identity` is the address it returned. Every call presents that
         # credential; drafts and import use the bound routes; no service token exists.
-        self._door = cfg.door_login
+        # #1008 part 5: in token / fixed mode a PERSONAL token (pst_, minted by a signed-in human)
+        # is a human credential too. The Worker knows whose it is, so it takes the same bound
+        # routes as a door credential: drafts and import without an asserted identity, EXPUNGE
+        # and organize with its own caps, role queues from its own whoami. A static estate
+        # token (anything else) keeps the user-token behaviour of part 3, unchanged.
+        self._door = cfg.door_login or (cfg.auth_mode in USER_TOKEN_MODES and token.startswith("pst_"))
         # Set by the server after login (T8): called, from any thread, when the Worker says
         # this door credential is no longer valid.
         self.on_credential_lost: Optional[Callable[[], None]] = None
@@ -553,7 +558,7 @@ class PosternAccount:
         mid-session. A fetch that fails yields no role folders and says so loudly: the
         fail-closed answer, unchanged from when the map was parsed at startup.
         """
-        if self._role_folders_cache is None and self._user_token_mode:
+        if self._role_folders_cache is None and self._user_token_mode and not self._door:
             # Role queues are not served in token and fixed mode: the membership read needs
             # the imap-scoped service token, and a process-wide cache filled with one
             # session's token must never serve another session. No fetch, no folders.
@@ -632,8 +637,7 @@ class PosternAccount:
     def _mailbox(self, folder: _Folder, *, list_view: bool) -> PosternMailbox:
         delete_enabled = (
             folder.delete_writable
-            and not self._user_token_mode
-            and (self._door or self._cfg.service_delete_token is not None)
+            and (self._door or (not self._user_token_mode and self._cfg.service_delete_token is not None))
         )
         # Built once and handed to both the IMAP-service seam (drafts/import) and the
         # organize seam (seen/flags/move): one token, one breaker, one object.
