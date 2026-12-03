@@ -219,7 +219,7 @@ export async function mintNativeSession(
 ): Promise<Minted | null> {
   const account = await authenticateAccount(env, username, password);
   if (!account) return null;
-  // null here is a password that changed between the verify and the write: the same answer as a
+  // null here is an account that changed between the verify and the write (password, or From address): the same answer as a
   // wrong password, because the password that was typed is no longer the account's password.
   return await insertSessionIfCurrent(env, account);
 }
@@ -259,16 +259,17 @@ async function insertSessionIfCurrent(env: Env, account: AuthenticatedAccount): 
     console.error("session principal lookup failed; minting without one", err instanceof Error ? err.message : String(err));
   }
 
-  // With a verified hash the row is written only while that hash is still the stored one, in
-  // the same statement, so a password change landing after the verify cannot leave a session.
+  // With a verified hash the row is written only while that hash and the From address this
+  // sign-in read are still the stored ones, in the same statement, so a password change or a
+  // From change landing after the verify cannot leave a session.
   const written = await env.DB.prepare(
     `INSERT INTO webmail_sessions
        (id_hash, identity, display_name, caps, csrf_hash, issued_at, last_seen_at, expires_at, revoked, username, principal_id)
      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
-     WHERE ? IS NULL OR EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0)`,
+     WHERE ? IS NULL OR EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND from_addr = ? AND disabled = 0)`,
   )
     .bind(idHash, account.fromAddr, account.displayName, caps.join(","), csrfHash, issuedAt, issuedAt, expiresAt,
-      account.username, principalId, account.secretHash ?? null, normalizeUsername(account.username), account.secretHash ?? null)
+      account.username, principalId, account.secretHash ?? null, normalizeUsername(account.username), account.secretHash ?? null, account.fromAddr)
     .run();
   if ((written.meta?.changes ?? 0) === 0) return null;
 
