@@ -14,7 +14,7 @@ Back up the durable state; the derived state you can always rebuild.
 | State | Where | Durable? | If lost |
 |---|---|---|---|
 | Messages (headers, bodies, flags, threads) | D1 `postern`, table `messages` (+ `attachments`, `smtp_credentials`, `vector_ledger`) | **DURABLE** | Gone unless backed up |
-| Per-recipient read state, drafts, folder placement, UID counters, webmail sessions | D1 `postern`, tables `message_seen_by`, `drafts`, `draft_attachments`, `mailbox_placement`, `mailbox_uid_counter`, `webmail_sessions` | **DURABLE** | Same-domain unread state, in-progress drafts, and Archive/Trash/Junk placement are gone; losing `mailbox_uid_counter` is a UIDVALIDITY-class event (RFC 3501) since a restore without it reissues folder UIDs from scratch, so an IMAP client must be told (bump UIDVALIDITY) to discard its cache instead of trusting stale UIDs |
+| Per-recipient read state, drafts, folder placement, UID counters | D1 `postern`, tables `message_seen_by`, `drafts`, `draft_attachments`, `mailbox_placement`, `mailbox_uid_counter` | **DURABLE** | Same-domain unread state, in-progress drafts, and Archive/Trash/Junk placement are gone; losing `mailbox_uid_counter` is a UIDVALIDITY-class event (RFC 3501) since a restore without it reissues folder UIDs from scratch, so an IMAP client must be told (bump UIDVALIDITY) to discard its cache instead of trusting stale UIDs |
 | Attachment bytes | R2 bucket `postern-attachments` | **DURABLE** | Gone unless backed up; `attachments.r2_key` rows would dangle |
 | Full-text search index | D1 virtual table `messages_fts` | Derived | Rebuilt from `messages` by the FTS triggers (see restore) |
 | Vectorize embeddings | Vectorize index | Derived | Rebuilt from D1 via `POST /api/admin/reindex` |
@@ -40,13 +40,16 @@ export the base tables only, as **data** (the schema lives in the repo, in
 
 ```bash
 cd inbound
+# The table list is generated, not typed: scripts/backup-tables.mjs holds it, and a CI test
+# (backup-tables.test.ts) fails when schema.sql gains a table that is in neither list.
 npx wrangler d1 export postern --remote \
   --no-schema \
-  --table messages --table attachments \
-  --table smtp_credentials --table vector_ledger \
-  --table message_seen_by --table drafts --table draft_attachments \
-  --table mailbox_placement --table mailbox_uid_counter --table webmail_sessions \
+  $(node scripts/backup-tables.mjs) \
   --output postern-data-$(date +%Y%m%d-%H%M).sql
+
+# AUTOINCREMENT high-water marks. The export above does NOT carry them (measured; see 3.2).
+npx wrangler d1 execute postern --remote --json \
+  --command "SELECT name, seq FROM sqlite_sequence" > postern-sequence-$(date +%Y%m%d-%H%M).json
 ```
 
 Store the `.sql` file off Cloudflare (your own encrypted backup location). Run it
@@ -56,6 +59,20 @@ requests**, so prefer a low-traffic window.
 
 `vector_ledger` is included because it is cheap and lets a restore skip a full
 reindex; it is still derivable, so dropping it from the list is harmless.
+
+**Tables the export leaves out, and why** (the list is `EXCLUDE` in `scripts/backup-tables.mjs`):
+
+| Table | Why it is not exported |
+|---|---|
+| `messages_fts` | Virtual FTS5 index; `wrangler d1 export` cannot dump it. The `messages` triggers rebuild it on load. |
+| `webmail_sessions` | Live session grants. A restore would revive sessions ended since the backup. Users sign in again. (Older versions of this guide exported it; a backup file is a store of session credentials, so it no longer does.) |
+| `webmail_auth_failures` | Transient sign-in throttle counters. Stale lockouts would deny real users. |
+| `principal_read_misses` | Daily parity counters, no mail, no identifiers. |
+
+Everything else in `schema.sql` is exported, including `agent_identities`, `audit_log`,
+`delegation_grants`, `delegation_exclusions` (the human-only thread marks),
+`principals`, `credentials` and `principal_addresses`. Older versions of this guide
+named 10 of the tables and a restore from that list dropped all of these.
 
 ### 2.2 Time Travel (point-in-time, in place)
 
@@ -112,9 +129,19 @@ npx wrangler r2 bucket create postern-attachments
 #    triggers, so the data load in step 3 repopulates search automatically.
 npx wrangler d1 execute postern --remote --file=schema.sql
 
-# 3. Load the message data. Each INSERT fires the AFTER INSERT trigger, so
-#    messages_fts is rebuilt as the rows land (no manual rebuild needed).
+# 3a. schema.sql seeds the static-slot rows of `principals`, and the backup carries
+#     them too, so clear the table first or the load fails on a duplicate key.
+npx wrangler d1 execute postern --remote --command "DELETE FROM principals;"
+
+# 3b. Load the data. Each INSERT fires the AFTER INSERT trigger, so
+#     messages_fts is rebuilt as the rows land (no manual rebuild needed).
 npx wrangler d1 execute postern --remote --file=postern-data-YYYYMMDD-HHMM.sql
+
+# 3c. Restore the AUTOINCREMENT high-water marks (section 3.2). Without this, new mail
+#     reuses the ids (IMAP UIDs) of mail that was deleted before the backup.
+#     Run once per row of postern-sequence-*.json (name, seq); never lower a value.
+npx wrangler d1 execute postern --remote --command \
+  "INSERT INTO sqlite_sequence(name, seq) SELECT 'messages', <seq> WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='messages'); UPDATE sqlite_sequence SET seq = MAX(seq, <seq>) WHERE name='messages';"
 
 # 4. Baseline-seed d1_migrations so CI sees the schema as already applied and does
 #    not re-run migrations (the same step as a schema.sql install; see DEPLOY.md
@@ -136,9 +163,88 @@ Then finish the store and the worker:
 - **Verify:** run `inbound/smoke.mjs` (DEPLOY.md section 2). A green run means the
   store reads, sends, threads, and searches again.
 
-This drill was validated locally: a scoped `--no-schema` export loaded into a
-fresh `schema.sql` store returns every message, and a full-text query matches,
-because the triggers repopulate `messages_fts` as the rows are inserted.
+A scoped `--no-schema` export loaded into a fresh `schema.sql` store returns every
+message, and a full-text query matches, because the triggers repopulate `messages_fts`
+as the rows are inserted. The restore drill (3.3) measures all of this and the UID
+behavior below.
+
+### 3.1 What a restore brings back (read this before you restore)
+
+A restore returns the database to the backup's moment, **including everything that was
+revoked or changed after it**:
+
+- **Revoked credentials come back.** A runtime agent identity revoked after the backup is
+  active again. A delegation grant revoked after the backup is active again. A user
+  disabled after the backup is enabled again.
+- **Old passwords come back.** A password reset or change after the backup is undone.
+- **The audit log that would show the gap is in the same database**, so it is rewound too.
+  Keep an outside record of every revoke and password change with its date.
+
+After every restore, before any client or agent is pointed at it: re-apply each revoke,
+disable and password change made since the backup time, and **rotate the static tokens**
+(the worker secrets, which a restore does not touch but which anyone holding a backup
+may know) if you cannot say exactly what changed. Worker secrets are write-only, so a
+rotation is a fresh `wrangler secret put` for each.
+
+### 3.2 IMAP UIDs after a restore (measured)
+
+INBOX, Sent and All use `messages.id` as the IMAP UID, and the door's UIDVALIDITY is
+door config (`POSTERN_IMAP_UIDVALIDITY`), not D1. `messages.id` is AUTOINCREMENT, so its
+high-water mark lives in `sqlite_sequence`.
+
+**Measured (2026-12-03, local D1 rehearsal of `scripts/restore-drill.mjs`):** a
+`wrangler d1 export --no-schema --table ...` does NOT carry `sqlite_sequence`. After a
+restore from such an export, the next message got id 3 where the production store had
+issued id 3 to a message that was deleted before the backup: **the UID was reused**. With
+the high-water mark restored (step 3c) the next id was 4. The remote drill repeats this
+against a real D1 and records the result on #987.
+
+So a restore does two things, both mandatory:
+
+1. Restore the high-water mark (step 3c).
+2. **Bump `POSTERN_IMAP_UIDVALIDITY` (strictly greater than the last value) before any
+   door serves the restored store.** Mail that arrived after the backup is gone, so a client
+   may hold a UID for a message the restored store never had, or will issue again to a
+   different message. A UIDVALIDITY bump makes every client drop its cache and resync, which
+   is the only safe answer (RFC 3501 section 2.3.1.1). `mailbox_uid_counter` (the durable
+   folders: Drafts, Trash, Junk, Archive) is restored with the data and has the same
+   rule: bump its `uidvalidity` too, or bump the door constant and treat the durable
+   folders as new.
+
+### 3.3 The restore drill (`inbound/scripts/restore-drill.mjs`)
+
+Run it to prove a backup restores, without touching production. It uses the same Cloudflare
+account under names that contain `drill`, never the production names.
+
+```bash
+cd inbound
+D=$HOME/scratch/postern-drill-1            # mode 700, outside any clone
+node scripts/restore-drill.mjs export --dir $D --prod-db postern --prod-worker <worker> \
+  --prod-bucket postern-attachments --prod-config <your wrangler config> --attachments 25   # READ-ONLY on production
+node scripts/restore-drill.mjs up     --dir $D --prod-db postern --prod-db-id <production database id>
+node scripts/restore-drill.mjs load   --dir $D --prod-config <your wrangler config>
+node scripts/restore-drill.mjs verify --dir $D
+node scripts/restore-drill.mjs down   --dir $D
+```
+
+What it enforces (each has a test in `restore-drill.test.ts`): it refuses to run when the
+drill database id equals the production id; the drill config has no `EMAIL` binding, no
+route and no custom domain (the smoke sends real mail); every command carries `--config`
+for the drill; Time Travel is never run; `webmail_sessions` is wiped after the load; fresh random values
+are set for every production secret NAME and go to `wrangler secret put` on stdin only; the
+transcript is searched for each value at the end and must hold none; and `down` deletes the
+worker, database, bucket and local files, then reads each back as absent.
+
+What it reports (the only thing to publish): row counts per table, whether the sampled
+attachment hashes match, HTTP status codes, the UID measurement, and booleans. No
+subject, address, message id, account id or database id.
+
+`--local` rehearses the database steps against wrangler's local store with no Cloudflare
+resource. It does not exercise the deploy, the secrets or the worker, and says so in the
+evidence (`notMeasured`).
+
+The drill checks the restore, not the restore of your Email Routing rule, DNS, worker secrets
+you keep elsewhere or the production worker config: those are yours to re-create.
 
 ## 4. Monitoring
 
@@ -323,3 +429,48 @@ GROUP BY outcome;
 
 `ok` counts the calls the route answered. `refused` counts admin-slot calls (403). A 404
 (unarmed) writes no row.
+
+## 6. Who can read what: agents, humans and shared logins
+
+### 6.1 Agent read access: a fresh install and an upgrade differ
+
+`AGENT_READ_SCOPE` decides what a credential with the `read` capability (a registry token or
+a runtime agent identity) reads. The default is the wider value.
+
+| Deploy | `AGENT_READ_SCOPE` | An agent with `read` reads |
+|---|---|---|
+| **New install** (the installer writes it) | `granted` | its own address, the role queues it is on, and addresses it holds an active grant on |
+| **Upgraded** deploy (the installer never adds it; `--adopt` carries the live value) | unset, same as `estate` | **the whole deployment** (every human's mail) |
+| any other value | | treated as `granted` (fails closed) and logged as a config error |
+
+Check what a credential really reaches, rather than assuming:
+
+```bash
+curl -sH "authorization: Bearer <token>" "$BASE/api/whoami"
+# identityScope.kind: "estate" (wide) or "member" (own address); capabilities: what it may do
+```
+
+Changing an upgraded deploy to `granted` narrows every existing read-capable agent at
+once. List them first (`GET /api/admin/identities`) and grant what each needs
+([DELEGATION.md](DELEGATION.md)). Details: DELEGATION.md section 4.1.
+
+### 6.2 Setting up one shared human login
+
+Use this when several people read one mailbox (for example `support@`).
+
+1. Create ONE user whose `from` is the shared address:
+   `POST /api/admin/users` with `{"username":"support","from":"support@example.com"}` (an
+   admin or `both` token; a generated password is returned once), or
+   `postern admin users create`. Turn on sign-in with `WEBMAIL_AUTH_BACKEND` = `native`.
+2. Give the people that username and password. They sign in to webmail and get a session
+   scoped to that address (and its role queues), not the estate.
+3. **Never share a token instead.** Do not hand out `POSTERN_API_TOKEN`, a `both` token or
+   any static slot token as the shared login: a static read token reads every address, cannot
+   be revoked for one person, and `both` also sends, deletes and administers.
+4. Know the costs. One password serves webmail, SMTP submission and IMAP, so a leak from one
+   phone leaks all three and rotating it breaks every client at once. The audit log names the
+   login, not the person. If you need per-person revocation, give each person their own
+   login and put them on a role queue (`POSTERN_VIEWER_ROLES`) for the shared address.
+5. To remove one person's access from a shared login, change its password
+   (`POST /api/admin/users/{username}/password`; it ends the user's sessions). A restore can
+   undo that: see 3.1.
