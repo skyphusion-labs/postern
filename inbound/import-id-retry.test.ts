@@ -4,6 +4,7 @@
 
 import { describe, it, expect } from "vitest";
 import { handleApi } from "./src/api";
+import { IMPORT_ID_ATTEMPTS, importRetryId } from "./src/store";
 import { realEnv } from "./realdb";
 
 const ORIGIN = "https://postern.example";
@@ -71,5 +72,44 @@ describe("an import whose derived id is held by another row (postern#1005)", () 
     const again = await s.doImport(A, s.mime("plain@x"));
     expect(again.status, again.text).toBe(200);
     expect(again.json.messageId).toBe(first.json.messageId);
+  });
+
+  it("every attempt held by another origin: the import is refused (502) and no occupying row changes", async () => {
+    const s = setup();
+    const first = await s.doImport(A, s.mime("full@x"));
+    expect(first.status, first.text).toBe(201);
+    const d0 = first.json.messageId as string;
+    s.raw.prepare("UPDATE messages SET imported_by = ? WHERE message_id = ?").run(B, d0);
+    // Occupy every retry id with a copy of that row, held by B.
+    const cols = (s.raw.prepare("PRAGMA table_info(messages)").all() as Json[]).map((c) => c.name as string).filter((n) => n !== "id");
+    const list = cols.join(", ");
+    const ids = [d0];
+    for (let n = 1; n < IMPORT_ID_ATTEMPTS; n++) {
+      const id = await importRetryId(d0, n);
+      ids.push(id);
+      const sel = cols.map((c) => (c === "message_id" ? "?" : c === "claimed_id" ? "NULL" : c)).join(", ");
+      s.raw.prepare(`INSERT INTO messages (${list}) SELECT ${sel} FROM messages WHERE message_id = ?`).run(id, d0);
+    }
+    expect(ids).toHaveLength(IMPORT_ID_ATTEMPTS);
+    expect(new Set(ids).size, "the retry ids are distinct").toBe(IMPORT_ID_ATTEMPTS);
+    const snap = () => JSON.stringify(s.raw.prepare("SELECT * FROM messages ORDER BY id").all());
+    const before = snap();
+    const refused = await s.doImport(A, s.mime("full@x"));
+    expect(refused.status, refused.text).toBe(502);
+    expect(snap(), "no row was changed, delivered_to included").toBe(before);
+    // CONTROL: free the last retry id and the same import lands there.
+    s.raw.prepare("DELETE FROM messages WHERE message_id = ?").run(ids[IMPORT_ID_ATTEMPTS - 1]);
+    const landed = await s.doImport(A, s.mime("full@x"));
+    expect(landed.status, landed.text).toBe(201);
+    expect(landed.json.messageId).toBe(ids[IMPORT_ID_ATTEMPTS - 1]);
+  });
+
+  it("the retry id is not the first derivation and cannot be imitated by the counter-suffix shape the first draft used", async () => {
+    const first = "a".repeat(64);
+    const r1 = await importRetryId(first, 1);
+    expect(r1).not.toBe(first);
+    expect(await importRetryId(first, 1)).toBe(r1);
+    expect(await importRetryId(first, 2)).not.toBe(r1);
+    expect(await importRetryId("b".repeat(64), 1)).not.toBe(r1);
   });
 });
