@@ -19,11 +19,11 @@ import {
   passwordProblem,
   remove,
   setPassword,
+  teardown,
   updateUser,
   upsert,
   usernameProblem,
 } from "./smtpcreds";
-import { endUserSessions } from "./session";
 import { revokeTokensOf } from "./humantokens";
 import { auditStatement, OPERATOR_ACTOR } from "./adminkit";
 import { allowedFromDomain } from "./fromdomain";
@@ -254,10 +254,16 @@ async function patch(request: Request, env: Env, username: string): Promise<Resp
   }
   const before = await lookup(env, username);
   if (!before) throw notFound();
-  const user = await updateUser(env, username, changes, now());
+  // The write and the end of the user's sessions and door credentials are one batch (#1028).
+  // A disable ends them always; a From change ends them only if the stored From differs, which
+  // the batch decides in SQL (not from the read above). A name change or an enable ends nothing.
+  const end =
+    changes.disabled === true ? teardown()
+    : changes.fromAddr !== undefined ? teardown({ fromChangesTo: changes.fromAddr })
+    : undefined;
+  const user = await updateUser(env, username, changes, now(), end);
   if (!user) throw notFound();
-  const ends = changes.disabled === true || (changes.fromAddr !== undefined && changes.fromAddr !== before.fromAddr);
-  const sessionsEnded = ends ? await endUserSessions(env, username, before.fromAddr) : 0;
+  const sessionsEnded = end?.ended ?? 0;
   return json({ ok: true, user, sessionsEnded });
 }
 
@@ -268,8 +274,9 @@ async function resetPassword(request: Request, env: Env, username: string): Prom
   const before = await lookup(env, username);
   if (!before) throw notFound();
   const password = chosen ?? generateSecret();
-  if (!(await setPassword(env, username, await hashSecret(password, env), now()))) throw notFound();
-  const sessionsEnded = await endUserSessions(env, username, before.fromAddr);
+  const end = teardown();
+  if (!(await setPassword(env, username, await hashSecret(password, env), now(), undefined, end))) throw notFound();
+  const sessionsEnded = end.ended;
   // "I am locked out" has an operator fix: clear the ACCOUNT lockout only, never an IP row.
   await env.DB.prepare("DELETE FROM webmail_auth_failures WHERE scope_key = ?").bind("a:" + username).run();
   const out: Record<string, unknown> = { ok: true, user: await getUser(env, username), sessionsEnded };
@@ -301,8 +308,10 @@ async function revokeUserTokens(env: Env, username: string): Promise<Response> {
 
 async function deleteUser(env: Env, username: string): Promise<Response> {
   const before = await lookup(env, username);
-  if (!before || !(await remove(env, username))) throw notFound();
-  const sessionsEnded = await endUserSessions(env, username, before.fromAddr);
+  if (!before) throw notFound();
+  const end = teardown();
+  if (!(await remove(env, username, end))) throw notFound();
+  const sessionsEnded = end.ended;
   return json({ ok: true, deleted: username, sessionsEnded });
 }
 
@@ -331,9 +340,7 @@ export async function handleCredentialUpsert(request: Request, env: Env): Promis
       throw new AdminError(400, "E_VALIDATION_ERROR", "secret must be at least 12 characters", "password");
     }
     if (!chosen) chosen = generateSecret();
-    const before = await lookup(env, username);
-    await upsert(env, username, fromAddr, await hashSecret(chosen, env), now(), namedFrom !== undefined);
-    if (before) await endUserSessions(env, username, before.fromAddr);
+    await upsert(env, username, fromAddr, await hashSecret(chosen, env), now(), namedFrom !== undefined, teardown());
     // The stored state, not the request: a rotation that names no From keeps the stored one
     // and keeps the disabled flag, and the response says so (#1003).
     const after = await lookup(env, username);
@@ -349,10 +356,9 @@ export async function handleCredentialDelete(env: Env, rawUsername: string): Pro
   try {
     const username = pathUser(rawUsername);
     const before = await lookup(env, username);
-    if (!before || !(await remove(env, username))) {
+    if (!before || !(await remove(env, username, teardown()))) {
       return json({ ok: false, error: "E_NOT_FOUND", message: "no such credential" }, 404);
     }
-    await endUserSessions(env, username, before.fromAddr);
     return json({ ok: true, deleted: username });
   } catch (err) {
     if (err instanceof AdminError) return fail(err);

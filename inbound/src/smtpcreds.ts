@@ -388,6 +388,87 @@ export async function listUsers(
   return { users: page.map(toUser), nextCursor: more && page.length ? page[page.length - 1].username : null };
 }
 
+/**
+ * The end of one account's browser sessions and door credentials, asked for by an account
+ * write (#1028). It rides in the SAME `DB.batch` as the write, so a write that changes who
+ * may sign in never lands without the teardown, and the teardown never lands without the
+ * write (D1 runs a batch as one transaction). Every condition is decided IN SQL, inside the
+ * batch, from the stored row: no decision rests on a read made before the write.
+ */
+export interface Teardown {
+  /** End only if the account's stored From is not this one (a From change). Omitted: always. */
+  fromChangesTo?: string;
+  /** End only if the password row now holds this hash, i.e. the write in this batch landed. The
+   *  hash is salted, so the row carrying it is the proof; a lost compare-and-set ends nothing. */
+  onlyWithHash?: string;
+  /** Keep this session out of the sweep (change password rotates the caller's own). */
+  exceptIdHash?: string;
+  /** End this one session too, as its own statement in the same batch (the caller's own old
+   *  session, on a password change). Not counted in `ended`. */
+  alsoEndId?: string;
+  /** Filled from the batch result: browser sessions ended, door credentials not counted. */
+  ended: number;
+}
+
+export function teardown(opts: Omit<Teardown, "ended"> = {}): Teardown {
+  return { ...opts, ended: 0 };
+}
+
+/**
+ * The two teardown statements, sessions then door credentials. A pre-0015 session row has no
+ * username and is matched by the account's stored From, read in SQL. Door rows are matched
+ * through the password credential row, in any state. (The teardown runs before the mirror
+ * revokes that row, so this is not load-bearing for a delete; it keeps the match independent of
+ * the order the statements run in.)
+ */
+function teardownStatements(env: Env, username: string, t: Teardown): D1PreparedStatement[] {
+  const u = normalizeUsername(username);
+  const cond: string[] = [];
+  const args: unknown[] = [];
+  if (t.onlyWithHash !== undefined) {
+    cond.push("EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ?)");
+    args.push(u, t.onlyWithHash);
+  }
+  if (t.fromChangesTo !== undefined) {
+    cond.push("EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND from_addr != ?)");
+    args.push(u, t.fromChangesTo);
+  }
+  const guard = cond.map((c) => " AND " + c).join("");
+  const except = t.exceptIdHash === undefined ? "" : " AND id_hash != ?";
+  return [
+    env.DB.prepare(
+      "DELETE FROM webmail_sessions WHERE (username = ? OR (username IS NULL AND identity = (SELECT from_addr FROM smtp_credentials WHERE username = ?)))" +
+        except + guard,
+    ).bind(u, u, ...(t.exceptIdHash === undefined ? [] : [t.exceptIdHash]), ...args),
+    env.DB.prepare(
+      "UPDATE credentials SET revoked_at = ? WHERE type = 'door' AND revoked_at IS NULL AND principal_id IN " +
+        "(SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ?)" + guard,
+    ).bind(new Date().toISOString(), u, ...args),
+    ...(t.alsoEndId === undefined
+      ? []
+      : [env.DB.prepare("DELETE FROM webmail_sessions WHERE id_hash = ?" + guard).bind(t.alsoEndId, ...args)]),
+  ];
+}
+
+/** One batch: [teardown], write, mirror, [teardown]. A teardown that reads the row's CURRENT
+ *  state goes first (so a delete or a From change is read before it lands); one tied to the
+ *  new hash goes last (it needs the write). Returns the batch results and the sessions ended. */
+async function writeWithTeardown(
+  env: Env,
+  username: string,
+  write: D1PreparedStatement,
+  mirror: D1PreparedStatement[],
+  end: Teardown | undefined,
+): Promise<D1Result[]> {
+  const td = end ? teardownStatements(env, username, end) : [];
+  const after = end?.onlyWithHash !== undefined;
+  const stmts = after ? [write, ...mirror, ...td] : [...td, write, ...mirror];
+  const out = await env.DB.batch(stmts);
+  if (end) end.ended = out[after ? 1 + mirror.length : 0]?.meta?.changes ?? 0;
+  // The write's own result, whichever side the teardown sat on.
+  return after ? out : out.slice(td.length);
+}
+
 /** Create a user; never overwrites. Returns false when the username already exists. */
 export async function createUser(
   env: Env,
@@ -446,6 +527,7 @@ export async function updateUser(
   username: string,
   patch: { disabled?: boolean; displayName?: string | null; fromAddr?: string },
   now: string,
+  end?: Teardown,
 ): Promise<UserRecord | null> {
   const sets: string[] = [];
   const args: unknown[] = [];
@@ -464,10 +546,13 @@ export async function updateUser(
   if (sets.length === 0) return await getUser(env, username);
   sets.push("updated_at = ?");
   args.push(now, normalizeUsername(username));
-  const [res] = await env.DB.batch([
+  const [res] = await writeWithTeardown(
+    env,
+    username,
     env.DB.prepare(`UPDATE smtp_credentials SET ${sets.join(", ")} WHERE username = ?`).bind(...args),
-    ...mirrorHuman(env, normalizeUsername(username), now), // #854 M2
-  ]);
+    mirrorHuman(env, normalizeUsername(username), now), // #854 M2
+    end, // #1028: one batch with the write
+  );
   if ((res.meta?.changes ?? 0) === 0) return null;
   return await getUser(env, username);
 }
@@ -483,6 +568,7 @@ export async function setPassword(
   secretHash: string,
   now: string,
   expectedHash?: string,
+  end?: Teardown,
 ): Promise<boolean> {
   const u = normalizeUsername(username);
   const update = expectedHash === undefined
@@ -492,7 +578,9 @@ export async function setPassword(
       ).bind(secretHash, now, u, expectedHash);
   // #854 M2: every hash change, the upgrade-on-sign-in rehash included, moves the
   // credential's secret in the same batch.
-  const [res] = await env.DB.batch([update, ...mirrorHuman(env, u, now)]);
+  // #1028: the teardown rides in this batch, tied to the hash this call writes.
+  if (end) end.onlyWithHash = secretHash;
+  const [res] = await writeWithTeardown(env, u, update, mirrorHuman(env, u, now), end);
   return (res.meta?.changes ?? 0) > 0;
 }
 
@@ -504,11 +592,14 @@ export async function upsert(
   secretHash: string,
   now: string,
   setFrom = true,
+  end?: Teardown,
 ): Promise<void> {
   const u = normalizeUsername(username);
   // setFrom false (the caller named no From): an EXISTING row keeps its stored from_addr,
   // and fromAddr only seeds a new row (#1003 A2).
-  await env.DB.batch([
+  await writeWithTeardown(
+    env,
+    u,
     env.DB.prepare(
       `INSERT INTO smtp_credentials (username, from_addr, secret_hash, disabled, created_at, updated_at)
        VALUES (?, ?, ?, 0, ?, ?)
@@ -517,18 +608,22 @@ export async function upsert(
          secret_hash = excluded.secret_hash,
          updated_at = excluded.updated_at`,
     ).bind(u, fromAddr, secretHash, now, now, setFrom ? 1 : 0),
-    ...mirrorHuman(env, u, now), // #854 M2
-  ]);
+    mirrorHuman(env, u, now), // #854 M2
+    end, // #1028: one batch with the write
+  );
 }
 
 /** Remove a credential. Returns true if a row was deleted. */
-export async function remove(env: Env, username: string): Promise<boolean> {
+export async function remove(env: Env, username: string, end?: Teardown): Promise<boolean> {
   const u = normalizeUsername(username);
   if (!u) return false;
-  const [res] = await env.DB.batch([
+  const [res] = await writeWithTeardown(
+    env,
+    u,
     env.DB.prepare("DELETE FROM smtp_credentials WHERE username = ?").bind(u),
-    ...mirrorHuman(env, u, new Date().toISOString()), // #854 M2: revoke and disable, never delete
-  ]);
+    mirrorHuman(env, u, new Date().toISOString()), // #854 M2: revoke and disable, never delete
+    end, // #1028: one batch with the write
+  );
   return (res.meta?.changes ?? 0) > 0;
 }
 

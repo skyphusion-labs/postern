@@ -26,7 +26,7 @@ from typing import Optional
 from twisted.cred import credentials
 from twisted.cred.error import UnauthorizedLogin
 from twisted.internet import protocol
-from twisted.internet.defer import maybeDeferred
+from twisted.internet.defer import Deferred, maybeDeferred
 from twisted.mail import imap4
 from twisted.python import log
 from twisted.python.compat import networkString
@@ -223,7 +223,112 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         account = getattr(avatar, "account", avatar)
         if account is not None and hasattr(account, "on_credential_lost"):
             account.on_credential_lost = self._credential_lost
+            if getattr(account, "holds_revocable_credential", False):
+                self._door_account = account
+                self._start_door_poll(account)
         return result
+
+    # #1028: a connection that holds a revocable credential keeps checking it, whatever the
+    # client is doing. Without this the only checks were a folder refresh (which the Drafts
+    # folder never makes) and the client's next real command, so an idle Drafts client, or one
+    # that never SELECTs, heard of a revoke late.
+    _door_account = None
+    _door_poll = None
+
+    def _start_door_poll(self, account):
+        from twisted.internet.task import LoopingCall
+
+        seconds = getattr(account, "credential_check_seconds", 0)
+        if seconds <= 0 or self._door_poll is not None:
+            return
+        self._door_poll = LoopingCall(self._door_tick)
+        self._door_poll.start(seconds, now=False).addErrback(self._door_poll_died)
+
+    def _door_poll_died(self, failure):
+        """The tick loop itself broke (not a check inside it, which is counted). An unwatched
+        connection is not a safe one: fail CLOSED."""
+        log.err(failure, "postern-imap: credential check loop stopped; closing the connection")
+        self._door_poll = None
+        self._bye_credential_ended()
+
+    def _stop_door_poll(self):
+        poll, self._door_poll = self._door_poll, None
+        if poll is not None and poll.running:
+            poll.stop()
+
+    def _door_tick(self):
+        """One timed check. Returns the Deferred so ticks cannot overlap."""
+        return self._door_liveness()
+
+    # How many checks in a row may go unanswered (a 5xx, a timeout, an open breaker) before the
+    # connection is closed. "Could not ask" is not "still valid": a Worker that is down cannot
+    # vouch for the credential, and the client could not read new data or log in again anyway.
+    _DOOR_MAX_MISSES = 3
+    # A positive answer this young is reused, so a NOOP loop is not one Worker read each.
+    _DOOR_FRESH_SECONDS = 5.0
+    _door_pending = None
+    _door_misses = 0
+    _door_ok_at = None
+
+    def _door_liveness(self):
+        """Check the credential in the threadpool; None when there is nothing to ask.
+
+        A 401 already ended the connection through the client hook. Any other failure is
+        counted: it never ends the connection by itself and never fails a NOOP, but
+        _DOOR_MAX_MISSES in a row close it. A positive answer resets the count.
+        """
+        import time
+
+        account = self._door_account
+        if account is None or getattr(self, "_credential_ended", False):
+            return None
+        if self._door_ok_at is not None and time.monotonic() - self._door_ok_at < self._DOOR_FRESH_SECONDS:
+            return None
+        # Checks in flight are shared: NOOPs pipelined before the first answer wait for it
+        # instead of each starting a Worker read.
+        if self._door_pending is not None:
+            waiter = Deferred()
+
+            def release(result):
+                waiter.callback(None)
+                return result
+
+            self._door_pending.addBoth(release)
+            return waiter
+        d = in_pool(account.check_credential_live)
+        self._door_pending = d
+
+        def done(result):
+            self._door_pending = None
+            return result
+
+        d.addBoth(done)
+        d.addCallbacks(self._door_answered, self._door_unanswered)
+        return d
+
+    def _door_answered(self, _result):
+        import time
+
+        self._door_misses = 0
+        self._door_ok_at = time.monotonic()
+
+    def _door_unanswered(self, failure):
+        from .client import PosternAuthError
+
+        if failure.check(PosternAuthError):
+            return None  # the Worker said no: the hook has already closed the connection
+        self._door_misses += 1
+        log.msg(
+            "postern-imap: credential check unanswered (%d of %d): %s"
+            % (self._door_misses, self._DOOR_MAX_MISSES, failure.getErrorMessage())
+        )
+        if self._door_misses >= self._DOOR_MAX_MISSES:
+            self._bye_credential_ended()
+        return None
+
+    def connectionLost(self, reason=protocol.connectionDone) -> None:
+        self._stop_door_poll()
+        imap4.IMAP4Server.connectionLost(self, reason)
 
     def _credential_lost(self):
         """Any thread: hop to the reactor, then say BYE and close."""
@@ -235,6 +340,7 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         if getattr(self, "_credential_ended", False):
             return
         self._credential_ended = True
+        self._stop_door_poll()
         if self.transport is None:
             return
         log.msg("postern-imap: door credential ended, closing the connection")
@@ -483,10 +589,16 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         """
         mbox = getattr(self, "mbox", None)
         refresh = getattr(mbox, "refresh_now", None)
+        # #1028: a revocable credential is checked on every NOOP, whatever the folder (or none).
+        live = self._door_liveness()
         if not callable(refresh):
-            imap4.IMAP4Server.do_NOOP(self, tag)
-            return None
-        d = maybeDeferred(refresh)
+            if live is None:
+                imap4.IMAP4Server.do_NOOP(self, tag)
+                return None
+            live.addBoth(lambda _ignored: imap4.IMAP4Server.do_NOOP(self, tag))
+            return live
+        d = live if live is not None else maybeDeferred(lambda: None)
+        d.addCallback(lambda _ignored: maybeDeferred(refresh))
         d.addCallback(self._cbNoopRefresh, mbox)
         d.addErrback(self._ebNoopRefresh)
         d.addBoth(lambda _ignored: imap4.IMAP4Server.do_NOOP(self, tag))

@@ -467,6 +467,29 @@ class PosternAccount:
             breaker=self._breaker,
         )
 
+    @property
+    def holds_revocable_credential(self) -> bool:
+        """True when this login acts with a credential the Worker can end (a door
+        credential or a personal token), so the connection has to keep checking it."""
+        return self._door
+
+    @property
+    def credential_check_seconds(self) -> float:
+        """How often an idle connection re-checks the credential (its own interval, not the
+        mail poll's: POSTERN_IMAP_POLL_SECONDS=0 does not turn the revoke check off)."""
+        return float(self._cfg.imap_credential_check_seconds or 0)
+
+    def check_credential_live(self) -> None:
+        """BLOCKING: ask the Worker whether this credential still stands (#1028).
+
+        One cheap authed read (whoami). A 401 reaches on_credential_lost through the client,
+        which ends the connection, and is then raised; any other failure is the caller's to
+        log, never a reason to end the connection. Runs in the threadpool, never on the
+        reactor. A no-op for a login that holds no revocable credential.
+        """
+        if self._door:
+            self._client().whoami()
+
     def _credential_lost(self) -> None:
         hook = self.on_credential_lost
         if hook is not None:
