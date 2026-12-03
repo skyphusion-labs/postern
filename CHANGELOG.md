@@ -35,6 +35,11 @@ been sent; other 409 554), with fixed reply text.
 - The operator check on the admin-only debug routes admits the static `both` token by name.
 - New post-deploy check `inbound/scripts/check-d1-changes.mjs` (see `docs/OPERATIONS.md` section 4.5).
 
+- Semantic and hybrid search query Vectorize with high-precision scoring (`returnValues: true`),
+  so approximate scoring no longer drops a vector whose exact cosine ranks in the top 50 (#963, the
+  `ann-miss` verdict). Costs query latency and about 150 KB of returned vectors per query
+  (768 dimensions x 50 x 4 bytes).
+
 ## v1.22.0
 
 MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the

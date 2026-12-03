@@ -17,10 +17,10 @@
 //   - OFF BY DEFAULT: answers 404 unless the deploy sets SEARCH_DEBUG=1. A query plus the
 //     ids that match it is a content oracle over the whole estate, so the operator turns it
 //     on for a measurement window and off again.
-//   - APPROXIMATE SCORES. Production queries without returnValues, so Vectorize scores
+//   - SCORES. Until #963 (b) production queried without returnValues, so Vectorize scored
 //     approximately (developers.cloudflare.com/vectorize/best-practices/query-vectors, read
 //     2026-11-13); window 1 of #950 measured a 0.10 to 0.11 gap against the exact cosine.
-//     So every raw match also carries its EXACT cosine, recomputed from its stored vector,
+//     Production now sets returnValues:true and the gap should read ~0; re-measure it. Every raw match also carries its EXACT cosine, recomputed from its stored vector,
 //     and the gold verdict compares exact with exact (floorExact), never exact with the
 //     approximate floorScore.
 //   - ids and scores only. No subject, sender, recipient, date or body leaves this route,
@@ -287,7 +287,9 @@ export async function handleSearchDebug(
     exhausted: !full,
     floorScore,
     floorExact,
-    scoring: "approximate",
+    // #963 (b): production queries set returnValues:true (high-precision scoring). approxError
+    // stays: it is the measured gap, and ~0 is the expected reading now.
+    scoring: "high-precision",
     approxError,
     raw,
     fused,
