@@ -188,6 +188,10 @@ export interface ListQuery {
    * this includes the viewer's authored Sent rows in All while keeping Inbox
    * recipient-relative. Never accepted directly from a query parameter. */
   viewer?: string;
+  /** The caller's own address, set by the API edge for every scoped read (a bound session,
+   *  a role queue member, a delegated view). Decides who sees a sent copy's Bcc list: only
+   *  the sender. Absent = estate reader, shown as stored. Never caller-controlled. */
+  bccViewer?: string;
   q?: string; // FTS over subject + body
   /** Inclusive lower bound on messages.date (#647). CANONICAL: the API edge has already
    *  normalized it to the exact form this column stores, which is what lets a plain string
@@ -261,6 +265,8 @@ export interface SearchQuery {
   seen?: boolean;
   /** Internal bound-session account boundary; never caller-controlled. */
   viewer?: string;
+  /** As ListQuery.bccViewer. */
+  bccViewer?: string;
   limit?: number;
   cursor?: string;
 }
@@ -1072,6 +1078,25 @@ function parseDeliveredTo(deliveredTo: string | null, toAddr: string): string[] 
   if (!deliveredTo) return [toAddr];
   const members = deliveredTo.split(",").map((s) => s.trim()).filter(Boolean);
   return members.length > 0 ? members : [toAddr];
+}
+
+/** A recipient's view of a sent copy shows only what the recipient was sent.
+ *
+ *  A same-domain send is stored ONCE as an outbound row (#350), so every delivered recipient
+ *  reads that row as their own copy. The Bcc list belongs to the sender: for any other
+ *  viewer the `bcc` field is dropped and Bcc addresses are taken out of `deliveredTo`
+ *  (a Bcc recipient keeps their own address). `viewers` is the caller's read scope; absent
+ *  means an estate reader (operator token, RPC door), who sees the row as stored. */
+export function viewForRecipient<T extends { direction: string; from: string; bcc: string | null; deliveredTo: string[] }>(
+  m: T,
+  viewers: readonly string[] | undefined,
+): T {
+  if (viewers === undefined || !m.bcc) return m;
+  const mine = viewerList(viewers);
+  if (m.direction === "outbound" && mine.includes(m.from.replace(/[A-Z]+/g, (c) => c.toLowerCase()))) return m;
+  const hidden = new Set(parseRecipients(m.bcc).map((a) => a.toLowerCase()));
+  for (const v of mine) hidden.delete(v);
+  return { ...m, bcc: null, deliveredTo: m.deliveredTo.filter((a) => !hidden.has(a.toLowerCase())) };
 }
 
 // --- Reads (CONTRACT section 1 / section 4) ---
@@ -2097,7 +2122,8 @@ export async function get(
   readScope: string | readonly string[],
 ): Promise<StoredMessage | null> {
   if (!(await messageAccessible(env, messageId, readScope))) return null;
-  return await getUnscoped(env, messageId);
+  const msg = await getUnscoped(env, messageId);
+  return msg ? viewForRecipient(msg, viewerList(readScope)) : null;
 }
 
 /**
@@ -2201,7 +2227,8 @@ export async function thread(
   const pageRows = rows.slice(0, limit);
   const items: StoredMessage[] = [];
   for (const row of pageRows) {
-    items.push(rowToMessage(row, await attachmentsFor(env.DB, row.message_id)));
+    const msg = rowToMessage(row, await attachmentsFor(env.DB, row.message_id));
+    items.push(viewer === undefined ? msg : viewForRecipient(msg, viewerList(viewer)));
   }
   const last = pageRows[pageRows.length - 1];
   return { items, cursor: hasMore && last ? encodeCursor(last.date, last.id) : null };
@@ -2612,7 +2639,7 @@ export async function list(env: Env, q: ListQuery): Promise<Page<StoredMessageSu
   const rows = res.results ?? [];
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
-  const items = page.map(rowToSummary);
+  const items = page.map((row) => viewForRecipient(rowToSummary(row), q.bccViewer === undefined ? undefined : [q.bccViewer]));
   const last = page[page.length - 1];
   const cursor = hasMore && last ? encodeCursor(last.date, last.id) : null;
   return { items, cursor };
@@ -2850,6 +2877,13 @@ export async function folders(
  * re-ranked semantic set is a post-v1 nicety, noted not built.
  */
 export async function search(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
+  const page = await searchHits(env, q);
+  if (q.bccViewer === undefined) return page;
+  const viewers = [q.bccViewer];
+  return { ...page, items: page.items.map((hit) => ({ ...hit, message: viewForRecipient(hit.message, viewers) })) };
+}
+
+async function searchHits(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
   const mode = q.mode ?? "fts";
   // Same refusal the HTTP edge returns as E_VALIDATION_ERROR. An omitted mode is
   // fts, which still pages; only the two score-ranked modes have nothing to seek.
