@@ -114,6 +114,11 @@ const EXEMPT: Record<string, string> = {
     "#740 S5: a POST that makes a grant on the session's own address; a write of a grant record, not a read of mail",
   "self-delegation-revoke":
     "#740 S5: a DELETE that revokes a grant on the session's own address; a write of a grant record, not a read of mail",
+  "tokens-list": "#1008: the caller's own personal API tokens (credential metadata), not stored mail, pinned to the caller's own principal",
+  "tokens-mint": "#1008: a POST that makes a personal token; a write of a credential, not a read of mail",
+  "tokens-revoke-all": "#1008: a DELETE that revokes the caller's own tokens; a write of credentials, not a read of mail",
+  "tokens-rotate": "#1008: a POST that replaces one of the caller's own tokens; a write of credentials, not a read of mail",
+  "tokens-revoke": "#1008: a DELETE that revokes one of the caller's own tokens; a write of a credential, not a read of mail",
   "self-audit":
     "#740 S5: audit rows about the session's own address; log records, not stored mail, and pinned to that one address by construction",
   "self-exclusions-list":
