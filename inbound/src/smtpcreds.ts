@@ -162,6 +162,13 @@ export interface AuthenticatedAccount {
   username: string;
   fromAddr: string;
   displayName: string | null;
+  /**
+   * The stored hash this verify was made against (after an upgrade-on-sign-in rehash, the
+   * upgraded one). A caller that mints a credential from this verify writes it only while the
+   * stored hash is still this one, so a password change that lands between the verify and the
+   * write leaves nothing behind. Every password change writes a new, salted hash.
+   */
+  secretHash?: string;
 }
 
 interface CredRow {
@@ -304,14 +311,16 @@ export async function authenticateAccount(
   }
   const ok = await verifySecret(secret, cred.secretHash, cred.username, env);
   if (!ok) return null;
+  let current = cred.secretHash;
   if (needsRehash(cred.secretHash, env)) {
     try {
-      await setPassword(env, cred.username, await hashSecret(secret, env), new Date().toISOString(), cred.secretHash);
+      const upgraded = await hashSecret(secret, env);
+      if (await setPassword(env, cred.username, upgraded, new Date().toISOString(), cred.secretHash)) current = upgraded;
     } catch (err) {
       console.error("hash upgrade failed:", err instanceof Error ? err.message : String(err));
     }
   }
-  return { username: cred.username, fromAddr: cred.fromAddr, displayName: cred.displayName };
+  return { username: cred.username, fromAddr: cred.fromAddr, displayName: cred.displayName, secretHash: current };
 }
 
 /** The relay seam: the bound From on success, else null (POST /api/smtp-auth). */
