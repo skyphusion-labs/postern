@@ -585,14 +585,11 @@ injectable transport, so no network is touched.
   message has no honest home in a direction-filtered view over the store, and
   `Notes` refuses as a pure placeholder (#109). What never happens in any of them is
   an OK with nothing stored.
-- **UIDs are an interim ordinal over the date-ordered snapshot**, with a constant
-  `UIDVALIDITY`. This preserves a client cache across reconnects in the common
-  case, but per RFC 3501 it is NOT a true UID: it shifts (silently, under constant
-  `UIDVALIDITY`) on a deletion OR a backdated arrival (a new message with an old
-  `Date` inserts mid-order). The conformant fix is an arrival-order monotonic
-  insertion key as the UID, exposed by #103 and consumed in a follow-up; if a shift
-  is ever observed before then we bump `UIDVALIDITY` rather than let UIDs move
-  silently.
+- **UIDs for INBOX, Sent and All are `messages.id`** (#103: AUTOINCREMENT, assigned in arrival
+  order and never reused), under the door's constant `POSTERN_IMAP_UIDVALIDITY`. Drafts, Trash,
+  Junk and Archive use per-folder counters (`mailbox_uid_counter`) with their own UIDVALIDITY.
+  A restore from backup can reuse ids unless the high-water mark is restored and UIDVALIDITY is
+  bumped: see docs/OPERATIONS.md 3.2.
 - **Attachments are inlined over IMAP.** When a message is opened, the proxy fetches
   attachment bytes from `GET /api/messages/{id}/attachments/{i}` and projects them as
   MIME parts in a `multipart/mixed` message, so MUAs (Thunderbird, Apple Mail, etc.)
