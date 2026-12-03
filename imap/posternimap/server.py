@@ -1293,6 +1293,6 @@ def run(cfg: Config) -> None:
     # Never log the token or any secret. URL + mode only.
     log.msg(
         f"postern-imap listening {scheme}://{cfg.listen_host}:{cfg.listen_port} "
-        f"-> {cfg.api_url} (auth_mode={cfg.auth_mode}, proxy_protocol={cfg.proxy_protocol.mode})"
+        f"-> {cfg.api_url} (auth_mode={cfg.auth_mode}, native_login={'door' if cfg.door_login else ('service-token' if cfg.auth_mode == 'native' else 'n/a')}, proxy_protocol={cfg.proxy_protocol.mode})"
     )
     reactor.run()  # type: ignore
