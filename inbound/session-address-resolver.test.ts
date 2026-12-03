@@ -84,11 +84,13 @@ describe("a session whose stored address is not the account's current From", () 
     });
     const change = await s.call("POST", "/api/session/password", { cookie: c.cookie, csrf, body: { currentPassword: PASSWORD, newPassword: NEXT } });
     expect(fired(), "the change really landed in the gap").toBe(true);
-    const fresh = change.headers.getSetCookie().length ? jar(change) : null;
-    if (fresh) {
-      const me = await s.call("GET", "/api/whoami", { cookie: fresh.cookie });
-      expect(me.status, "a session on the previous address must not resolve").toBe(401);
-    }
+    // Unconditional, response first: the replacement session is written only while the new
+    // hash and the From it read are still the stored ones (#1028), so a From change landing in
+    // the gap refuses the change with NO cookie, and no session row survives.
+    expect(change.status, change.text).toBe(401);
+    expect(change.headers.getSetCookie(), "no replacement session is minted").toEqual([]);
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM webmail_sessions").get() as Json).n, "no session row survives").toBe(0);
+    expect((await s.call("GET", "/api/whoami", { cookie: c.cookie })).status, "the old cookie is dead").toBe(401);
   });
 
   it("control: a session on the current address resolves, before and after a rotation", async () => {

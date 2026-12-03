@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/mail"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/emersion/go-sasl"
@@ -72,6 +74,7 @@ type submissionSession struct {
 	remote    string // real client IP (PROXY-recovered when trusted, #155), for logging
 	authed    bool
 	boundFrom string
+	login     string // canonical login of the authenticated user (#993: part of the send key)
 	rcpts     []string
 }
 
@@ -137,6 +140,7 @@ func (s *submissionSession) authenticate(username, password string) error {
 	s.throttle.success(account)
 	s.authed = true
 	s.boundFrom = identity
+	s.login = account
 	if submissionDebug {
 		log.Printf("submission auth OK user_len=%d -> identity=%q", len(username), identity)
 	}
@@ -209,6 +213,10 @@ func (s *submissionSession) Data(r io.Reader) error {
 	if err != nil {
 		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: err.Error()}
 	}
+
+	// #993: a stable key per accepted DATA transaction, so the client's resend after an
+	// unanswered attempt is the recorded outcome and never a second dispatch.
+	payload.IdempotencyKey = submissionKey(s.login, s.boundFrom, s.rcpts, strings.TrimSpace(env.GetHeader("Message-ID")), raw)
 
 	if err := s.sender.Send(payload); err != nil {
 		return mapSendError(payload, err)
@@ -368,15 +376,79 @@ func mapSendError(p SendPayload, err error) error {
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "submission temporarily unavailable"}
 	}
 	switch {
+	case se.status == 409:
+		return mapKeyedConflict(p, se)
 	case se.status == 401 || se.status == 403:
 		log.Printf("submission send rejected: worker returned %d (treated as transient -- token/WAF, not sender validation): %s", se.status, se.msg)
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "submission temporarily unavailable"}
+	case se.status == 429:
+		// The Worker's rate limit is a refusal that may be retried (E_RATE_LIMIT_EXCEEDED): transient.
+		log.Printf("submission send rate-limited by the worker from=%s", p.From)
+		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 7, 0}, Message: "rate limited, try again later"}
 	case se.status == 413:
 		return &smtp.SMTPError{Code: 552, EnhancedCode: smtp.EnhancedCode{5, 3, 4}, Message: "message too large"}
 	case se.status >= 500:
 		log.Printf("submission send upstream failure (%d): %s", se.status, se.msg)
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "upstream send failed, try again"}
 	default:
-		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "rejected: " + se.msg}
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "rejected: " + workerReason(se.msg)}
 	}
+}
+
+// mapKeyedConflict maps a Worker 409 on a keyed send by its error code, never by status alone,
+// and answers fixed text: the Worker body carries a send id and is never echoed (#993).
+//
+//   - E_SEND_IN_PROGRESS: the Worker is still dispatching (the door gave up first). Transient,
+//     451, so the client retries; a 550 would say "failed" while the mail is being sent.
+//   - E_SEND_OUTCOME_UNKNOWN: the mail MAY have been sent. Permanent, with text saying so; a 451
+//     would make the client loop for the life of the key, and a plain "rejected" would be false.
+//   - anything else (E_IDEMPOTENCY_MISMATCH, an unknown 409): permanent, not retried.
+func mapKeyedConflict(p SendPayload, se *sendError) error {
+	var body struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal([]byte(se.msg), &body)
+	switch body.Error {
+	case "E_SEND_IN_PROGRESS":
+		log.Printf("submission send in progress at the worker from=%s", p.From)
+		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "message is still being sent, try again"}
+	case "E_SEND_OUTCOME_UNKNOWN":
+		log.Printf("submission send outcome unknown at the worker from=%s", p.From)
+		return &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 3, 0}, Message: "outcome unknown: the message may have been sent; do not resend it automatically"}
+	default:
+		log.Printf("submission send conflict at the worker from=%s code=%q", p.From, body.Error)
+		return &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 5, 4}, Message: "submission conflicts with an earlier one; not sent again"}
+	}
+}
+
+var sendIDRe = regexp.MustCompile(`snd_[0-9a-f]{32}`)
+
+// workerReason is what a Worker refusal may say in an SMTP reply: the `message` field alone (or
+// the `error` code), one printable-ASCII line, capped, with any send id removed. Never the raw
+// body: it can carry a send id and whatever else a later Worker adds (#993 M4).
+func workerReason(body string) string {
+	var b struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &b) != nil {
+		return "the worker refused the message"
+	}
+	text := b.Message
+	if text == "" {
+		text = b.Error
+	}
+	var out strings.Builder
+	for _, r := range sendIDRe.ReplaceAllString(text, "") {
+		if r >= 0x20 && r < 0x7f {
+			out.WriteRune(r)
+		}
+		if out.Len() >= 160 {
+			break
+		}
+	}
+	if s := strings.TrimSpace(out.String()); s != "" {
+		return s
+	}
+	return "the worker refused the message"
 }
