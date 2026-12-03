@@ -50,6 +50,8 @@ function referenceRequiredScope(method: string, path: string): RouteScope | null
   if (method === "POST" && path === "/api/messages/seen") return "organize";
   if (method === "POST" && (path === "/api/messages/flags" || path === "/api/messages/move")) return "organize";
   if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return "send";
+  // #986 adds GET /api/sends/{sendId} at `send` scope (one durable send record).
+  if (method === "GET" && (path === "/api/sends" || path.startsWith("/api/sends/"))) return "send";
   if (path === "/api/imap/drafts" || path.startsWith("/api/imap/drafts/")) return "imap";
   if (method === "POST" && path === "/api/imap/import") return "imap";
   // #438 adds GET /api/imap/roles at `imap` scope. This reference is the recorded
@@ -116,6 +118,7 @@ const CORPUS = [
   "/api/roles", "/api/whoami", "/api/drafts", "/api/drafts/", "/api/drafts/d1", "/api/drafts/d1/send",
   "/api/drafts/d1/attachments", "/api/drafts/d1/attachments/a1",
   "/api/imap/drafts", "/api/imap/drafts/d1", "/api/imap/import", "/api/imap/roles",
+  "/api/sends", "/api/sends/", "/api/sends/snd_0", "/api/sends/snd_0/x", "/api/sendsx", "/api/sendsx/a",
   "/api/admin/smtp-credentials", "/api/admin/smtp-credentials/", "/api/admin/smtp-credentials/bob",
   "/api/admin/reindex", "/api/admin/reconcile", "/api/admin/reproject",
   "/api/admin/search-debug", "/api/admin/search-debugx", "/api/admin/search-debug/x",

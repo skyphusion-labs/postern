@@ -380,3 +380,24 @@ CREATE TABLE IF NOT EXISTS principal_read_misses (
   misses  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day, kind)
 );
+
+-- Durable send record (#986, migration 0026). No address, subject or body; see the migration.
+CREATE TABLE IF NOT EXISTS send_records (
+  id                  TEXT PRIMARY KEY,
+  cred                TEXT NOT NULL,
+  owner               TEXT NOT NULL,
+  key_hash            TEXT,
+  fingerprint         TEXT NOT NULL,
+  message_id          TEXT NOT NULL,
+  state               TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'failed', 'unknown')),
+  attempts            INTEGER NOT NULL DEFAULT 1,
+  provider_message_id TEXT,
+  thread_id           TEXT,
+  stored              INTEGER NOT NULL DEFAULT 0,
+  error_code          TEXT,
+  recipient_count     INTEGER NOT NULL,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_send_records_key ON send_records(owner, key_hash) WHERE key_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_send_records_created ON send_records(created_at);
