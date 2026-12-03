@@ -487,7 +487,7 @@ export async function setPassword(
   return (res.meta?.changes ?? 0) > 0;
 }
 
-/** Create or rotate a credential (upsert on username). The legacy admin route. */
+/** Create or rotate a credential (upsert on username). The legacy admin route. A rotation changes the secret and the From, never the disabled flag (#1003): enable and disable go through updateUser (PATCH /api/admin/users/{username}). */
 export async function upsert(
   env: Env,
   username: string,
@@ -503,7 +503,6 @@ export async function upsert(
        ON CONFLICT(username) DO UPDATE SET
          from_addr = excluded.from_addr,
          secret_hash = excluded.secret_hash,
-         disabled = 0,
          updated_at = excluded.updated_at`,
     ).bind(u, fromAddr, secretHash, now, now),
     ...mirrorHuman(env, u, now), // #854 M2
