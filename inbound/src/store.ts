@@ -3373,7 +3373,7 @@ export async function embedQuery(env: Env, text: string): Promise<number[] | nul
 /**
  * Vectorize's OWN ceiling on topK for the way we query it.
  *
- * 50 with `returnValues: true` or `returnMetadata: "all"`; 100 only with neither; 20 on a
+ * 50 with `returnValues: true` or `returnMetadata: "all"` (we pass BOTH, #963 b); 100 only with neither; 20 on a
  * LEGACY V1 index, where returnMetadata is a boolean. We pass `returnMetadata: "all"` to read
  * `message_id` back, so 50 is our ceiling and there is no knob that raises it.
  *
@@ -3429,6 +3429,16 @@ async function nearestMessageIds(
   const res = (await env.VECTORIZE.query(queryVec, {
     topK,
     returnMetadata: "all",
+    // #963 (b): HIGH-PRECISION SCORING. Without this Vectorize scores approximately and can
+    // drop a vector whose exact cosine beats the 50th raw score (two measured production
+    // golds, exact ranks 4 and 47, both `ann-miss`). returnValues:true makes it rank on the
+    // stored vectors (developers.cloudflare.com/vectorize/best-practices/query-vectors, read
+    // 2026-12-03). It costs latency, and payload: dimension x topK floats per query (768 x 50
+    // x 4 B = about 150 KB for bge-base). The documented topK ceiling is 50 with values OR
+    // metadata returned (platform/limits, read 2026-12-03), so VECTOR_TOPK_MAX is unchanged.
+    // The values are read by no one here; `matches` is not kept past this call (except in a
+    // debug trace), so they are garbage as soon as the collapse below is done.
+    returnValues: true,
   })) as { matches?: VectorizeMatch[] };
   const matches = res.matches ?? [];
   trace?.push({ queryVec, topK, wide, matches });

@@ -229,6 +229,11 @@ class Config:
     # connected client for the read's duration). The untagged EXISTS push that follows it
     # stays on the reactor, because it writes to the protocol transport.
     imap_poll_seconds: int = 30
+    # POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS (#1028): how often a connection that holds a revocable
+    # credential (a door credential or a personal token) asks the Worker whether it still stands.
+    # Independent of imap_poll_seconds, so turning the mail poll off does not turn the revoke check
+    # off. 0 disables the timer; a NOOP still checks.
+    imap_credential_check_seconds: int = 30
 
     # POSTERN_IMAP_UIDVALIDITY: the mailbox UIDVALIDITY (RFC 3501), a positive 32-bit
     # value. Constant across reconnects so a client's cached UID->message map stays
@@ -463,6 +468,9 @@ class Config:
         imap_poll_seconds = _int(e, "POSTERN_IMAP_POLL_SECONDS", 30)
         if imap_poll_seconds < 0:
             raise ConfigError("POSTERN_IMAP_POLL_SECONDS must be >= 0 (0 disables the poll)")
+        imap_credential_check_seconds = _int(e, "POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS", 30)
+        if imap_credential_check_seconds < 0:
+            raise ConfigError("POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS must be >= 0 (0 disables the timer)")
         imap_uidvalidity = _int(e, "POSTERN_IMAP_UIDVALIDITY", 1)
         if imap_uidvalidity < 1 or imap_uidvalidity > 0xFFFFFFFF:
             raise ConfigError(
@@ -615,6 +623,7 @@ class Config:
             pool_log_seconds=pool_log_seconds,
             imap_window=imap_window,
             imap_poll_seconds=imap_poll_seconds,
+            imap_credential_check_seconds=imap_credential_check_seconds,
             imap_uidvalidity=imap_uidvalidity,
             measure=measure,
             imap_wire_trace=imap_wire_trace,
