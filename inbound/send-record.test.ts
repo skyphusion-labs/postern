@@ -183,7 +183,9 @@ describe("#986 send record: failed, unknown and the rule that unknown never re-s
     const s = await setup();
     s.stub.behaviour = "hang";
     const inflight = s.call("POST", "/api/send", ALICE.token, { ...BODY, idempotencyKey: "stale" });
-    await new Promise((res) => setTimeout(res, 20));
+    // Wait on the event (the dispatch having started), not on a fixed sleep: under load 20 ms was
+    // not always enough (#1034).
+    for (let i = 0; i < 5000 && s.stub.dispatches < 1; i++) await new Promise((res) => setTimeout(res, 2));
     expect(s.stub.dispatches).toBe(1);
     const sendId = (s.rows()[0] as { id: string }).id;
 

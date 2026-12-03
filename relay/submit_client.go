@@ -41,6 +41,9 @@ type SendPayload struct {
 	Text        string            `json:"text,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	Attachments []SendAttachment  `json:"attachments,omitempty"`
+	// IdempotencyKey (#993) makes a resend of the same DATA reconcile to ONE send record at
+	// the Worker (inbound/src/sendrecord.ts, Worker v1.19.0 or later). See submissionKey.
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 }
 
 // SubmitClient talks to the worker for the submission seam (#68): it validates a
