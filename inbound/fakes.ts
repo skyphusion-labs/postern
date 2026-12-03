@@ -35,6 +35,7 @@ interface Row {
   mailbox: string | null;
   trashed_at: string | null;
   claimed_id?: string | null;
+  imported_by?: string | null;
 }
 
 interface AttRow {
@@ -597,13 +598,14 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
         // true-dedup no-op (recipient already a member -> WHERE false -> no row).
         // Bind order (#342): delivered_set(15), cc(16), bcc(17), sender(18),
         // reply_to(19), wire_size(20), projected_size(21), projection_version(22),
-        // seen(23), claimed_id(24), merge_rcpt(25), where-rcpt(26), is_fresh cmp =
-        // delivered_set(27).
+        // seen(23), claimed_id(24), imported_by(25), merge_rcpt(26), where-rcpt(27), is_fresh
+        // cmp = delivered_set(last); the imported_by guard bind is the one before it.
         if (/INSERT INTO messages/i.test(sql) && /ON CONFLICT/i.test(sql)) {
           const b = bound as unknown[];
           const message_id = b[0] as string;
           const delivered_set = b[15] as string;
-          const merge_rcpt = b[25] as string;
+          const merge_rcpt = b[26] as string;
+          const importedGuard = b[b.length - 2] as string;
           const existing = rows.find((r) => r.message_id === message_id);
           if (!existing) {
             rows.push({
@@ -637,6 +639,7 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
               mailbox: null,
               trashed_at: null,
               claimed_id: b[24] as string | null,
+              imported_by: b[25] as string | null,
             });
             return { results: [{ thread_id: b[14] as string | null, is_fresh: 1 }] as unknown as T[] };
           }
@@ -657,6 +660,9 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
           ) {
             return { results: [] as unknown as T[] }; // different message: no merge
           }
+          // The row must also be of the same origin: an imported row joins only its own importer's
+          // import, and a delivered row is never joined by an import.
+          if ((existing.imported_by ?? "") !== importedGuard) return { results: [] as unknown as T[] };
           existing.delivered_to = `${current}${merge_rcpt},`;
           const is_fresh = existing.delivered_to === delivered_set ? 1 : 0;
           return { results: [{ thread_id: existing.thread_id, is_fresh }] as unknown as T[] };
@@ -749,12 +755,14 @@ export function makeFakeEnv(overrides: Partial<Record<string, unknown>> = {}): F
         // store.resolveThreadId: every thread candidate in one IN (...) query. Like SQL,
         // it returns the matching rows in no promised order; the store picks by
         // candidate order.
-        if (/SELECT id, message_id, claimed_id, thread_id, trusted FROM messages WHERE message_id IN \(/i.test(sql)) {
+        if (/SELECT id, message_id, claimed_id, thread_id, trusted, imported_by FROM messages WHERE \(?message_id IN \(/i.test(sql)) {
+          const skipImported = /imported_by IS NULL/i.test(sql);
           const ids = new Set(bound as string[]);
           const results = rows
             .filter((r) => ids.has(r.message_id) || (r.claimed_id != null && ids.has(r.claimed_id)))
+            .filter((r) => !skipImported || r.imported_by == null)
             .reverse()
-            .map((r) => ({ id: r.id, message_id: r.message_id, claimed_id: r.claimed_id ?? null, thread_id: r.thread_id, trusted: r.trusted }));
+            .map((r) => ({ id: r.id, message_id: r.message_id, claimed_id: r.claimed_id ?? null, thread_id: r.thread_id, trusted: r.trusted, imported_by: r.imported_by ?? null }));
           return { results: results as unknown as T[] };
         }
         if (/FROM messages WHERE thread_id = \?/i.test(sql)) {

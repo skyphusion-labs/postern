@@ -60,6 +60,16 @@ in #12.
   acknowledged and nothing is double-stored. On a MISS the raw MIME is persisted
   through `POST /api/imap/import` rather than dropped. An id that merely COLLIDES
   with a different message is not a match and does not suppress the store (#643).
+  **An imported message is private to the account that imported it** (postern#1001). It is a
+  copy of that account's own history, not a delivery: it is stored for the importing identity
+  only, whatever the folder, and the To, Cc and Bcc addresses on it do not read it, get an
+  unread mark, or see it in a list, search, thread or folder count. An import never changes a
+  message another user already holds (no recipient added, no folder move), and a message that
+  later arrives by real delivery is stored as its own row, never joined to an import. An import
+  is always stored under a derived id, with the Message-ID it carried kept as the claimed id. Limits: a delegate with a read grant on the importing address reads the
+  import, as do the members of a role queue when the importing identity is the role address, and
+  estate readers (the operator token, the RPC entrypoint, a door outside per-account mode) read
+  every row.
   Apple Mail auto-saves mid-compose into `Drafts`, and those drafts are DURABLE
   server-side via `POST /api/imap/drafts`, so they survive a reconnect and are
   visible from another device; a Drafts APPEND needs `POSTERN_API_TOKEN_IMAP` plus a

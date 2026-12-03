@@ -13,6 +13,27 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+- **An imported message is visible to its importer only** (postern#1001). `POST /api/imap/import`
+  and the IMAP door APPEND store a copy of the caller's own history, so the row is delivered to
+  the importer and to nobody else, in every folder and for a bare or display-name From. The To,
+  Cc and Bcc addresses on an import do not read it, get an unread mark, or find it in list,
+  search, thread or folder counts. The Sent copy keeps its outbound direction and its headers for
+  the importer's own view.
+- **An import never changes a row it did not create.** When the Message-ID is already held by a
+  message the importer does not own, the import is stored as its own row under a derived id
+  instead of joining it; the folder placement is scoped to the importer; the thread lookup of an
+  import reads only what the importer may read. A real delivery never joins an imported row and
+  gets a row built from the delivered bytes, and a whole-store thread lookup skips imported rows.
+  The same import twice by the same importer is still one row.
+- **An import is always stored under its own derived id**, with the Message-ID it carried kept
+  as the claimed id, so an importer chooses no stored id and a real delivery always gets the
+  Message-ID it arrived with. The importer's own conversation still threads, and the IMAP door
+  and the message read find an import by that Message-ID for its importer only. A repeat of an
+  import is still one row with the same id.
+- **Migration 0027** adds the `imported_by` column and index (additive, no marker). No binding,
+  var or secret. Imported rows made before this change keep their stored delivered set. A self-hoster who
+  updates the Worker by hand must apply migration 0027 first.
+
 ## v1.20.1
 
 PATCH (2026-12-03). A sender whose From carries a display name reads their own imported Sent

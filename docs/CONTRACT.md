@@ -738,6 +738,20 @@ both directions:
 suite used to mock its own idea of the worker, which is how the published clients drifted a full
 feature generation behind while every suite stayed green.
 
+`POST /api/imap/import` stores a message that was not delivered through this instance, so the row is
+**private to the importing identity** (postern#1001): its delivered set is exactly the importer, whatever
+the folder and the From, and the To, Cc and Bcc headers are kept for the importer's own view only. No
+other address reads it, gets an unread mark for it, or finds it in list, search, thread or folder
+counts. An import never joins, moves or flags a row it did not create: an import is always stored under a
+derived id (the importer is part of the hash) and `claimed_id` keeps the header id, so an importer
+never chooses a stored `message_id`; a scoped thread lookup and the message read by Message-ID find
+an import by that claimed id for its importer only, and the folder placement runs scoped to the importer. A
+real delivery never joins an imported row either, and a whole-store thread lookup skips imported rows,
+so an import is never the parent of mail that reaches another user. Repeating the same import by the
+same importer answers `200 { stored:false }` with the same id. Read limits: a delegate with a read
+grant on the importing address, the members of a role queue when the importing identity is the role
+address, and estate readers see the row.
+
 `POST /api/imap/import` carries a whole message as base64 `rawMime`, and the DECODED size is
 capped at **22 MiB** (`MAX_IMPORT_MIME_BYTES` in `inbound/src/api.ts`), checked BEFORE the MIME is
 parsed (#493). Past it the answer is `413 { ok:false, error:"E_PAYLOAD_TOO_LARGE" }`, which the IMAP

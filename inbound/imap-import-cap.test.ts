@@ -75,7 +75,7 @@ describe("imap import decoded-size cap (#493)", () => {
     // The refusal is a REFUSAL, never a retryable 5xx (relay semantics, #429/#442).
     expect(res.status).toBeLessThan(500);
     // Never parsed, never stored.
-    expect(rows.find((r) => r.message_id === "oversize@example.com")).toBeUndefined();
+    expect(rows.find((r) => (r.claimed_id ?? r.message_id) === "oversize@example.com")).toBeUndefined();
   }, 120_000);
 
   it("accepts a decoded MIME body of exactly the cap (crossing means MORE than the cap)", async () => {
@@ -85,7 +85,7 @@ describe("imap import decoded-size cap (#493)", () => {
     const res = await handleApi(importRequest(atLimit), env, ctx);
 
     expect(res.status).toBe(201);
-    expect(rows.find((r) => r.message_id === "at-limit@example.com")).toMatchObject({
+    expect(rows.find((r) => (r.claimed_id ?? r.message_id) === "at-limit@example.com")).toMatchObject({
       direction: "outbound",
       mailbox: null,
     });
@@ -98,6 +98,6 @@ describe("imap import decoded-size cap (#493)", () => {
     const res = await handleApi(importRequest(small), env, ctx);
 
     expect(res.status).toBe(201);
-    expect(rows.find((r) => r.message_id === "ordinary@example.com")).toBeTruthy();
+    expect(rows.find((r) => (r.claimed_id ?? r.message_id) === "ordinary@example.com")).toBeTruthy();
   });
 });

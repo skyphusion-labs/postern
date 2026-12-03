@@ -116,7 +116,7 @@ describe("durable mailbox operations (#352)", () => {
       rawMime: btoa(raw),
     }), env, ctx);
     expect(imported.status).toBe(201);
-    expect(rows.find((r) => r.message_id === "imap-sent@example.com")).toMatchObject({
+    expect(rows.find((r) => (r.claimed_id ?? r.message_id) === "imap-sent@example.com")).toMatchObject({
       direction: "outbound",
       from_addr: "Conrad <conrad@skyphusion.org>",
       mailbox: null,

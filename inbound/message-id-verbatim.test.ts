@@ -168,8 +168,8 @@ describe("#486 a Message-ID over 64 chars survives ingest intact", () => {
     expect(generated).toHaveLength(36); // crypto.randomUUID()
   });
 
-  it("keeps the id verbatim on the IMAP APPEND path too (one shared normalizer)", async () => {
-    const { env, ctx } = realEnv({ POSTERN_API_TOKEN_IMAP: "imap-token" });
+  it("keeps the header id verbatim, as the claimed id, on the IMAP APPEND path too (one shared normalizer)", async () => {
+    const { env, ctx, raw } = realEnv({ POSTERN_API_TOKEN_IMAP: "imap-token" });
     const id = "a-very-long-imported-sent-copy-identifier-0123456789abcdef@skyphusion.org";
     expect(id.length).toBeGreaterThan(64);
     const mime = [
@@ -194,6 +194,8 @@ describe("#486 a Message-ID over 64 chars survives ingest intact", () => {
     );
 
     expect(res.status).toBe(201);
-    expect((await store.getUnscoped(env, id))?.messageId).toBe(id);
+    // An import is stored under a derived id; the header id it carried is kept whole.
+    expect(raw.prepare("SELECT claimed_id FROM messages WHERE claimed_id = ?").get(id)).toEqual({ claimed_id: id });
+    expect((await store.getUnscoped(env, id))).toBeNull();
   });
 });

@@ -92,7 +92,7 @@ describe("the Sent import accepts only the caller's own From", () => {
       env,
       ctx,
     );
-    return { status: res.status, stored: rows.some((r) => r.message_id === "imp1@skyphusion.org") };
+    return { status: res.status, stored: rows.some((r) => (r.claimed_id ?? r.message_id) === "imp1@skyphusion.org") };
   }
   it("CONTROL: the caller's own From is accepted, bare or with a display name or quoted name", async () => {
     for (const from of [MAL, "Mallory <mallory@skyphusion.org>", '"Mallory, M." <MALLORY@skyphusion.org>']) {

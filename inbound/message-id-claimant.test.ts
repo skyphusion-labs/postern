@@ -99,7 +99,7 @@ describe("Message-ID claimants", () => {
     let bound = 0;
     db.prepare = (sql: string) => {
       const stmt = orig(sql);
-      if (!/thread_id[\s\S]*FROM messages WHERE message_id IN/.test(sql)) return stmt;
+      if (!/thread_id[\s\S]*FROM messages WHERE \(?message_id IN/.test(sql)) return stmt;
       lookups++;
       const bind = stmt.bind.bind(stmt);
       stmt.bind = (...v: unknown[]) => { bound = v.length; return bind(...v); };
@@ -117,7 +117,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 
 describe("migration 0018 matches schema.sql", () => {
   const MIGRATION = readFileSync(join(HERE, "migrations", "0018_claimed_id.sql"), "utf8");
-  const SCHEMA = readFileSync(join(HERE, "schema.sql"), "utf8");
+  // Without the later imported_by column (migration 0027), so this stays a 0018-only comparison.
+  const SCHEMA = readFileSync(join(HERE, "schema.sql"), "utf8")
+    .replace(/,\n(?:\s*--[^\n]*\n)*\s*imported_by\s+TEXT\n\);/, "\n);")
+    .replace(/^CREATE INDEX IF NOT EXISTS idx_imported_by[^\n]*\n/m, "");
   // The schema before 0018: the same file without the claimed_id column and its index.
   const BEFORE = SCHEMA.replace(/,\n(?:\s*--[^\n]*\n)*\s*claimed_id\s+TEXT\n\);/, "\n);").replace(/^CREATE INDEX IF NOT EXISTS idx_claimed_id[^\n]*\n/m, "");
   const shape = (db: DatabaseSync) => [
