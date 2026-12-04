@@ -75,7 +75,7 @@ function fakeVectorize(o: { legacy?: boolean; seconds?: boolean; iso?: boolean }
 async function setup(o: { legacy?: boolean; seconds?: boolean; iso?: boolean } = {}) {
   const v = fakeVectorize(o);
   const AI = { async run(_m: string, i: { text: string[] }) { return { data: i.text.map(embed) }; } };
-  const r = realEnv({ AI, VECTORIZE: v.api, SEARCH_DEBUG: "1" });
+  const r = realEnv({ AI, VECTORIZE: v.api, SEARCH_DEBUG: "1", SEARCH_DEBUG_UNTIL: new Date(Math.floor(Date.now() / 1000) * 1000 + 3_600_000).toISOString().replace(".000Z", "Z") });
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) } as unknown as ExecutionContext;
   const put = async (id: string, subject: string, body: string) => {
