@@ -13,6 +13,10 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.23.0
+
+MINOR (2026-12-03). SMTP door idempotency key (#993), revocation in one batch and door liveness (#1028), high-precision semantic scoring and keyword hits for not-yet-indexed mail (#963).
+
 **SMTP door: an idempotency key per accepted DATA transaction (#993).** A resend of the same
 message after an unanswered attempt is the recorded outcome, never a second dispatch. **Requires
 Worker v1.19.0 or later** (send records, #986): roll the Worker before the relay. A Worker 409 is now
