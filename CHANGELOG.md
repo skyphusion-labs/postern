@@ -13,6 +13,18 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.24.0
+
+MINOR (2026-12-04). The search debug route expires on its own (#1038), a full account refuses a door login instead of churning credentials (#1037), deploy log hygiene and fixed error text in the deploy preflights (#1042), and four pinned behaviours (#1035).
+
+**Search debug route: armed by a window, not a flag (#1038).** `SEARCH_DEBUG=1` alone no longer arms `GET /api/admin/search-debug`. The route also needs `SEARCH_DEBUG_UNTIL`, a strict UTC time (`YYYY-MM-DDTHH:MM:SSZ`) that is in the future and at most 2 hours ahead on the Worker clock. It is read on every request, so the window ends by itself, with no restart. A missing, malformed, expired or too-distant expiry keeps the route off (404). A tagged deploy warns, by name, when either variable is in the config vars or the Worker secret list.
+
+**IMAP and SMTP door: a full account refuses instead of churning (#1037).** An account holds at most 20 live door credentials. At the cap, a login evicts only an idle credential (not used in the last 5 minutes, least recently used first); when every credential is in use the login is refused with `NO [LIMIT]` (RFC 5530) and the existing connections are not touched. The refusal is answered only after the password verified, never counts toward the account lockout, and writes at most one audit row per account per 10 minutes. Logins are bounded to 60 per minute per account. The IMAP door closes a connection silent for 30 minutes (`POSTERN_IMAP_IDLE_TIMEOUT_SECONDS`, the RFC 3501 floor) and, outside the PROXY wrapper, enables TCP keepalive (`POSTERN_IMAP_TCP_KEEPALIVE_SECONDS`); behind the PROXY wrapper the bound for a vanished client is the idle timer. The credential check ticks of different connections are spread out, and a check tick is bounded to 80 seconds.
+
+**Deploy log hygiene (#1042).** The deploy preflights print fixed error text, never the parser message or an upstream body. The wrangler deploy output goes to a file only; the log shows `deploy ok` and `version_id=<id>`, built by `deploy-log.mjs`. The debug drivers stop at the first 404 and print the count of calls answered 200. Docs and comments that said `SEARCH_DEBUG=1` alone arms the route are corrected.
+
+**Tests (#1035).** Four behaviours that mutations had left green are pinned.
+
 ## v1.23.0
 
 MINOR (2026-12-03). SMTP door idempotency key (#993), revocation in one batch and door liveness (#1028), high-precision semantic scoring and keyword hits for not-yet-indexed mail (#963).
