@@ -90,6 +90,12 @@ class AuthBackendError(Exception):
     """
 
 
+class DoorLimitError(Exception):
+    """The password was right but the account already holds its maximum of live door
+    credentials, every one in use (#1037). Not a bad credential: it never counts toward the
+    lockout, and the IMAP answer is `NO [LIMIT]` (RFC 5530), not a plain login failure."""
+
+
 def _const_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
@@ -306,6 +312,8 @@ class NativeDoorVerifier:
         except (ValueError, UnicodeDecodeError) as exc:
             raise AuthBackendError(f"invalid JSON from door login: {exc}") from exc
         if not data.get("ok"):
+            if data.get("error") == "E_DOOR_LIMIT":
+                raise DoorLimitError("account at its door credential limit")
             return None
         ident = data.get("identity")
         address = ident.get("from") if isinstance(ident, dict) else None
@@ -580,7 +588,7 @@ def build_portal(
     per-portal (== per-process), matching the relay's per-process model.
     """
     from twisted.cred import checkers, credentials, error, portal
-    from twisted.internet import defer
+    from twisted.internet import defer, reactor, task
     from twisted.mail import imap4
     from twisted.python import log
     from zope.interface import implementer
@@ -661,6 +669,10 @@ def build_portal(
                     # A genuine bad credential: this counts toward the lockout.
                     throttle.fail(account)
                     return failure_login()
+                if failure.check(DoorLimitError):
+                    # The password verified at the Worker: not a guess, so no throttle.fail().
+                    # The NO waits a few seconds (S2) so a fast-retrying client cannot spin it.
+                    return task.deferLater(reactor, cfg.imap_limit_delay_seconds, _limited)
                 if failure.check(AuthBackendError):
                     # A real backend fault (misconfig / unreachable): log it so the
                     # operator sees it, but still fail the login as plain bad creds so
@@ -674,6 +686,11 @@ def build_portal(
 
     def failure_login():
         raise error.UnauthorizedLogin("bad credentials")
+
+    def _limited():
+        from .limit import LoginLimited
+
+        raise LoginLimited("account at its connection limit")
 
     @implementer(portal.IRealm)
     class _Realm:

@@ -32,7 +32,8 @@ from twisted.python import log
 from twisted.python.compat import networkString
 
 from .auth import build_portal
-from .config import Config
+from .limit import LoginLimited
+from .config import DOOR_MAX_CHECK_MISSES, Config
 from .fetchwarm import fetch_reads
 from .mailbox import MailboxLoadError, _read_message_bytes
 from .proxywrap import wrap_listener_factory
@@ -194,6 +195,50 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         except (AttributeError, RuntimeError):
             # PROXY-wrapped / TLS transports may not expose setTcpNoDelay; harmless.
             pass
+        self._enable_tcp_keepalive()
+
+    # #1037 M4: a client that vanished without a FIN (a phone leaving wifi) must not hold its
+    # slot for the life of the credential. The post-login idle timeout (Twisted's POSTAUTH_TIMEOUT,
+    # 30 min, the RFC 3501 floor) frees a silent one; keepalive frees a half-open one in about
+    # keepalive_seconds + 60 s. The factory sets both from the config.
+    _tcp_keepalive_seconds = 60
+    # Probe interval and count after the idle time (the kernel then waits count * interval).
+    _KEEPALIVE_INTERVAL = 15
+    _KEEPALIVE_COUNT = 4
+
+    def _enable_tcp_keepalive(self):
+        seconds = self._tcp_keepalive_seconds
+        if not seconds or seconds <= 0:
+            return
+        import socket
+
+        try:
+            self.transport.setTcpKeepAlive(1)  # type: ignore[union-attr]  # SO_KEEPALIVE
+            sock = self.transport.getHandle()  # type: ignore[union-attr]
+        except (AttributeError, RuntimeError, OSError):
+            return  # a wrapped transport without a socket handle; nothing to tune
+        # Idle time: TCP_KEEPIDLE on Linux, TCP_KEEPALIVE on macOS (Python names both when present).
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        for opt, value in (
+            (idle, seconds),
+            (getattr(socket, "TCP_KEEPINTVL", None), self._KEEPALIVE_INTERVAL),
+            (getattr(socket, "TCP_KEEPCNT", None), self._KEEPALIVE_COUNT),
+        ):
+            if opt is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except (OSError, AttributeError):
+                pass
+
+    def _IMAP4Server__ebLogin(self, failure, tag):  # noqa: N802 (name-mangled Twisted hook)
+        """A login refused because the account is at its connection limit is `NO [LIMIT]`
+        (RFC 5530), not `NO LOGIN failed`, so a mail client says "too many connections" instead
+        of asking for the password again (#1037 S1). Every other failure is Twisted's."""
+        if failure.check(LoginLimited):
+            self.sendNegativeResponse(tag, b"[LIMIT] too many connections for this account")
+            return None
+        return imap4.IMAP4Server._IMAP4Server__ebLogin(self, failure, tag)  # type: ignore[attr-defined]
 
     def authenticateLogin(self, user, passwd):
         """Defer LOGIN to the portal, tagging the credentials with the connection's
@@ -241,14 +286,45 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         seconds = getattr(account, "credential_check_seconds", 0)
         if seconds <= 0 or self._door_poll is not None:
             return
-        self._door_poll = LoopingCall(self._door_tick)
-        self._door_poll.start(seconds, now=False).addErrback(self._door_poll_died)
+        self._door_poll = LoopingCall(self._door_loop_body)
+        if self._door_clock is not None:
+            self._door_poll.clock = self._door_clock
+        # S4: the first tick lands a random fraction of one interval after login, and the loop is
+        # then RE-PHASED from that tick: LoopingCall keeps its schedule on multiples of the interval
+        # from its start, so restoring the interval alone moves only the first tick and clients that
+        # reconnect together would tick together again from the second one on.
+        self._door_every = seconds
+        first = max(0.001, self._door_jitter() * seconds)
+        self._door_poll.start(first, now=False).addErrback(self._door_poll_died)
+
+    # Injectable for tests: the random source for the first-tick delay and the clock behind it.
+    _door_jitter = staticmethod(__import__("random").random)
+    _door_clock = None
+    _door_every = 0
+    _door_rephased = False
+
+    def _door_loop_body(self):
+        if not self._door_rephased and self._door_poll is not None and self._door_every:
+            self._door_rephased = True
+            from twisted.internet.task import LoopingCall
+
+            old = self._door_poll
+            fresh = LoopingCall(self._door_loop_body)
+            if self._door_clock is not None:
+                fresh.clock = self._door_clock
+            self._door_poll = fresh
+            # The next tick is one full interval after THIS one, so the phase follows the draw.
+            fresh.start(self._door_every, now=False).addErrback(self._door_poll_died)
+            old.stop()
+        return self._door_tick()
 
     def _door_poll_died(self, failure):
         """The tick loop itself broke (not a check inside it, which is counted). An unwatched
         connection is not a safe one: fail CLOSED."""
         log.err(failure, "postern-imap: credential check loop stopped; closing the connection")
-        self._door_poll = None
+        poll, self._door_poll = self._door_poll, None
+        if poll is not None and poll.running:
+            poll.stop()  # the re-phased loop may still be live when the first one broke
         self._bye_credential_ended()
 
     def _stop_door_poll(self):
@@ -263,7 +339,7 @@ class PosternIMAP4Server(imap4.IMAP4Server):
     # How many checks in a row may go unanswered (a 5xx, a timeout, an open breaker) before the
     # connection is closed. "Could not ask" is not "still valid": a Worker that is down cannot
     # vouch for the credential, and the client could not read new data or log in again anyway.
-    _DOOR_MAX_MISSES = 3
+    _DOOR_MAX_MISSES = DOOR_MAX_CHECK_MISSES
     # A positive answer this young is reused, so a NOOP loop is not one Worker read each.
     _DOOR_FRESH_SECONDS = 5.0
     _door_pending = None
@@ -1331,6 +1407,8 @@ class PosternIMAPFactory(protocol.Factory):
         # resolves credentials to a PosternAccount (auth.build_portal / #32).
         proto.portal = self._portal
         proto.factory = self
+        proto.POSTAUTH_TIMEOUT = self._cfg.imap_idle_timeout_seconds
+        proto._tcp_keepalive_seconds = self._cfg.imap_tcp_keepalive_seconds
         return proto
 
 

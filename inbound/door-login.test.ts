@@ -6,7 +6,8 @@ import { describe, it, expect, vi } from "vitest";
 import { handleApi } from "./src/api";
 import { sha256Hex } from "./src/sendidentity";
 import { SESSION_COOKIE, CSRF_COOKIE } from "./src/session";
-import { MAX_LIVE_DOOR_CREDENTIALS } from "./src/doorlogin";
+import { MAX_LIVE_DOOR_CREDENTIALS, MAX_DOOR_LOGINS_PER_MINUTE } from "./src/doorlogin";
+import { DOOR_IN_USE_WINDOW_MS } from "./src/humancred";
 import { pbkdf2Iterations } from "./src/smtpcreds";
 import { realEnv, putInbound } from "./realdb";
 
@@ -264,20 +265,169 @@ describe("T13: pruning and the live cap", () => {
     expect(s.doorRows(B).length).toBe(bBefore + 1);
   });
 
-  it("at most 20 live per principal: the oldest is revoked first, the newest works, another principal is unaffected", async () => {
+  it("at the cap an IDLE credential is evicted (least recently used first); the newest works, another principal is unaffected", async () => {
     const s = await setup();
     const bCred = await s.doorFor(B);
     const creds: string[] = [];
-    for (let i = 0; i < MAX_LIVE_DOOR_CREDENTIALS + 3; i++) {
-      creds.push(await s.doorFor(A));
-      // distinct created_at so "oldest" is well defined
-      s.raw.prepare("UPDATE credentials SET created_at = ? WHERE lookup = (SELECT lookup FROM credentials WHERE type='door' ORDER BY rowid DESC LIMIT 1)").run(new Date(Date.now() - (100 - i) * 1000).toISOString());
-    }
+    for (let i = 0; i < MAX_LIVE_DOOR_CREDENTIALS; i++) creds.push(await s.doorFor(A));
+    // every one has sat idle for longer than the in-use window, least recently used = creds[0]
+    const rows = s.doorRows(A);
+    rows.forEach((r, i) => {
+      const t = new Date(Date.now() - (DOOR_IN_USE_WINDOW_MS + 60_000) - (rows.length - i) * 1000).toISOString();
+      s.raw.prepare("UPDATE credentials SET last_used_at = ? WHERE id = ?").run(t, r.id);
+    });
+    const newest = await s.doorFor(A);
     const live = (s.raw.prepare("SELECT COUNT(*) AS n FROM credentials WHERE type='door' AND principal_id = ? AND revoked_at IS NULL").get(s.principalOf(A)) as Json).n;
-    expect(live).toBeLessThanOrEqual(MAX_LIVE_DOOR_CREDENTIALS);
-    expect((await s.call("GET", "/api/whoami", { token: creds[0] })).status, "the oldest was revoked").toBe(401);
-    expect((await s.call("GET", "/api/whoami", { token: creds[creds.length - 1] })).status).toBe(200);
+    expect(live).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+    expect((await s.call("GET", "/api/whoami", { token: creds[0] })).status, "the least recently used idle one was revoked").toBe(401);
+    expect((await s.call("GET", "/api/whoami", { token: creds[1] })).status, "only as many as needed").toBe(200);
+    expect((await s.call("GET", "/api/whoami", { token: newest })).status).toBe(200);
     expect((await s.call("GET", "/api/whoami", { token: bCred })).status).toBe(200);
+  });
+});
+
+// postern#1037 (TM-PN1203E-ERNST M1, M2, M3, M5, S1 to S3): at the cap a login evicts only idle
+// credentials and is REFUSED when every one is in use, instead of revoking a live connection
+// whose door then logs in again and evicts the next one.
+describe("#1037: a full account refuses instead of churning", () => {
+  const fill = async (s: Awaited<ReturnType<typeof setup>>, usedAgoMs = 1000, user = A) => {
+    const creds: string[] = [];
+    for (let i = 0; i < MAX_LIVE_DOOR_CREDENTIALS; i++) creds.push(await s.doorFor(user));
+    const t = new Date(Date.now() - usedAgoMs).toISOString();
+    s.raw.prepare("UPDATE credentials SET last_used_at = ? WHERE type = 'door' AND principal_id = ?").run(t, s.principalOf(user));
+    return creds;
+  };
+  const liveCount = (s: Awaited<ReturnType<typeof setup>>) =>
+    (s.raw.prepare("SELECT COUNT(*) AS n FROM credentials WHERE type='door' AND principal_id = ? AND revoked_at IS NULL").get(s.principalOf(A)) as Json).n as number;
+  const rows = (s: Awaited<ReturnType<typeof setup>>, outcome: string) =>
+    (s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'door.login' AND outcome = ? AND target_id = ?").get(outcome, s.principalOf(A)) as Json).n as number;
+
+  it("S1: every credential in use: the correct password is refused with E_DOOR_LIMIT, nothing minted, nothing revoked", async () => {
+    const s = await setup();
+    const creds = await fill(s);
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.error).toBe("E_DOOR_LIMIT");
+    expect(res.body.credential).toBeUndefined();
+    expect(liveCount(s)).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+    for (const c of creds) expect((await s.call("GET", "/api/whoami", { token: c })).status).toBe(200);
+  });
+
+  it("M1: the limit is answered only after the password verified: a wrong password on a full account is the plain {ok:false} and is counted", async () => {
+    const s = await setup();
+    await fill(s);
+    const wrong = await s.login(A, "wrong-password", "203.0.113.9");
+    expect(wrong.status).toBe(200);
+    expect(wrong.body).toEqual({ ok: false });
+    // counted: the account locks after repeated wrong guesses, as on a non-full account
+    let last = 200;
+    for (let i = 0; i < 12 && last !== 429; i++) last = (await s.login(A, "guess-" + i, "203.0.113." + (20 + i))).status;
+    expect(last).toBe(429);
+    // an unknown user on someone else's full account says nothing about it either
+    expect((await s.login("nobody@skyphusion.org", "x", "203.0.113.99")).body).toEqual({ ok: false });
+  });
+
+  it("M2a: cap+1 connections all in use, many retry rounds: bounded logins and audit rows, no live credential revoked", async () => {
+    const s = await setup();
+    const creds = await fill(s);
+    for (let round = 0; round < 10; round++) {
+      for (let k = 0; k < 3; k++) expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+      for (const c of creds) await s.call("GET", "/api/whoami", { token: c }); // the door ticks
+    }
+    expect(liveCount(s)).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+    expect(rows(s, "ok")).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+    expect(rows(s, "refused")).toBe(1);
+    for (const c of creds) expect((await s.call("GET", "/api/whoami", { token: c })).status).toBe(200);
+  });
+
+  it("M2b: cap+5 logins at once never leave more than the cap live", async () => {
+    const s = await setup();
+    const results = await Promise.all(Array.from({ length: MAX_LIVE_DOOR_CREDENTIALS + 5 }, () => s.login(A, PASSWORD, "203.0.113.9")));
+    expect(liveCount(s)).toBeLessThanOrEqual(MAX_LIVE_DOOR_CREDENTIALS);
+    expect(results.filter((r) => r.body.ok === true).length).toBe(liveCount(s));
+  });
+
+  it("M3: a credential last used 89 s ago is IN USE: login cap+1 revokes nothing", async () => {
+    const s = await setup();
+    await fill(s, 89_000);
+    expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    expect(liveCount(s)).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+  });
+
+  it("M3 CONTROL: one idle for longer than the window is evicted and the login succeeds", async () => {
+    const s = await setup();
+    await fill(s, 1000);
+    const oldest = s.doorRows(A)[0].id as string;
+    s.raw.prepare("UPDATE credentials SET last_used_at = ? WHERE id = ?").run(new Date(Date.now() - DOOR_IN_USE_WINDOW_MS - 5000).toISOString(), oldest);
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(res.body.ok, res.text).toBe(true);
+    expect((s.raw.prepare("SELECT revoked_at FROM credentials WHERE id = ?").get(oldest) as Json).revoked_at).not.toBeNull();
+    expect(liveCount(s)).toBe(MAX_LIVE_DOOR_CREDENTIALS);
+  });
+
+  it("M5: the way out: a password change frees every slot and the new password logs in at once", async () => {
+    const s = await setup();
+    await fill(s);
+    expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    const changed = await s.call("POST", "/api/session/password", { session: await s.signIn(A), body: { currentPassword: PASSWORD, newPassword: "a-brand-new-battery" } });
+    expect(changed.status, changed.text).toBe(200);
+    expect(liveCount(s)).toBe(0);
+    const res = await s.login(A, "a-brand-new-battery", "203.0.113.9");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(typeof res.body.credential).toBe("string");
+  });
+
+  it("S2: 50 refused logins in a minute write at most one audit row", async () => {
+    const s = await setup();
+    await fill(s);
+    for (let i = 0; i < 50; i++) expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    expect(rows(s, "refused")).toBe(1);
+    // after the window a new refusal is recorded again
+    s.raw.prepare("UPDATE audit_log SET at = ? WHERE outcome = 'refused'").run(new Date(Date.now() - 11 * 60_000).toISOString());
+    await s.login(A, PASSWORD, "203.0.113.9");
+    expect(rows(s, "refused")).toBe(2);
+  });
+
+  // ernst REV-PN1203E-1043 W13: the limit answer is not a wrong password. Six refusals (past the
+  // lockout threshold of 5) leave the account unlocked: once a slot is free the login is 200.
+  it("W13: refused logins never count toward the account lockout", async () => {
+    const s = await setup();
+    await fill(s);
+    for (let i = 0; i < 6; i++) expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    s.raw.prepare("UPDATE credentials SET revoked_at = ? WHERE id = (SELECT id FROM credentials WHERE type = 'door' AND principal_id = ? ORDER BY id LIMIT 1)").run(new Date().toISOString(), s.principalOf(A));
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(res.status, res.text).toBe(200);
+    expect(res.body.ok).toBe(true);
+  });
+
+  // W9: the refusal audit throttle is per principal. B refused inside A's 10 minutes writes its own row.
+  it("W9: a second account's refusal inside the window is recorded too", async () => {
+    const s = await setup();
+    await fill(s);
+    await fill(s, 1000, B);
+    expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    expect((await s.login(B, PASSWORD, "203.0.113.10")).body.error).toBe("E_DOOR_LIMIT");
+    expect(rows(s, "refused")).toBe(1);
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'door.login' AND outcome = 'refused' AND target_id = ?").get(s.principalOf(B)) as Json).n).toBe(1);
+  });
+
+  it("S3: the login past the per-minute limit is throttled and writes no row (a login/logout loop is bounded)", async () => {
+    const s = await setup();
+    for (let i = 0; i < MAX_DOOR_LOGINS_PER_MINUTE; i++) {
+      const r = await s.login(A, PASSWORD, "203.0.113.9");
+      expect(r.body.ok, `login ${i}: ${r.text}`).toBe(true);
+      s.raw.prepare("UPDATE credentials SET revoked_at = ? WHERE type = 'door' AND principal_id = ?").run(new Date().toISOString(), s.principalOf(A)); // the logout
+    }
+    const before = rows(s, "ok");
+    const over = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(over.status).toBe(429);
+    expect(over.headers.get("retry-after")).not.toBeNull();
+    expect(rows(s, "ok")).toBe(before);
+    expect(liveCount(s)).toBe(0);
+    // another principal is unaffected
+    expect((await s.login(B, PASSWORD, "203.0.113.9")).body.ok).toBe(true);
   });
 });
 
@@ -554,8 +704,7 @@ describe("a password change landing between the verify and the credential insert
     const res = await s.login(A, PASSWORD, "203.0.113.9");
     expect(fired()).toBe(true);
     expect(res.status).toBe(200);
-    expect(res.body.ok).toBe(false);
-    expect(res.body.credential).toBeUndefined();
+    expect(res.body).toEqual({ ok: false }); // exactly a wrong password: no E_DOOR_LIMIT in the gap (W6)
     expect(s.doorRows(A).filter((r) => r.revoked_at === null)).toHaveLength(0);
   });
 

@@ -20,6 +20,7 @@ import json
 import threading
 import http.server
 import unittest
+from typing import Any
 import urllib.request
 
 from posternimap.auth import AuthBackendError, AuthError, DoorLogin, NativeDoorVerifier, resolve_token
@@ -36,6 +37,7 @@ try:
 
     from posternimap.account import PosternAccount
     from posternimap.server import PosternIMAP4Server
+    from posternimap.limit import LoginLimited
 
     HAVE_TWISTED = True
 except ImportError:  # pragma: no cover
@@ -237,6 +239,7 @@ class _StubWorker:
     def __init__(self, role_queues=("support@example.com",)):
         self.passwords = {LABEL: PASSWORD}
         self.live = {CRED, HUMAN, ESTATE}
+        self.door_limit = False  # when set, a correct door login answers E_DOOR_LIMIT (#1037)
         self.whoami_status = None  # when set, /api/whoami answers this status (a Worker blip)
         self.role_queues = list(role_queues)
         self.seen: list[tuple[str, str, str, dict]] = []  # method, path, bearer, body
@@ -268,6 +271,8 @@ class _StubWorker:
                         return self._answer(401, {"ok": False})
                     if outer.passwords.get(body.get("username")) != body.get("password"):
                         return self._answer(200, {"ok": False})
+                    if outer.door_limit:
+                        return self._answer(200, {"ok": False, "error": "E_DOOR_LIMIT"})
                     return self._answer(200, {"ok": True, "credential": CRED, "identity": {"from": OWN}, "expiresIn": 1800})
                 if bearer not in outer.live:
                     return self._answer(401, {"ok": False})
@@ -591,6 +596,12 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         self.worker = _StubWorker()
         self.addCleanup(self.worker.stop)
         self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        # #1037 S4 jitters the first timed tick by a random fraction of the interval. These tests
+        # count the checks they drive by hand, so a random early tick would be a stray extra miss
+        # (it failed CI once at about 1 in 60). Fix the draw to the full interval; the jitter itself
+        # is pinned in DoorLimitTest.
+        self.addCleanup(setattr, PosternIMAP4Server, "_door_jitter", PosternIMAP4Server.__dict__["_door_jitter"])
+        setattr(PosternIMAP4Server, "_door_jitter", staticmethod(lambda: 1.0))
 
     def _server(self):
         from posternimap.auth import build_portal
@@ -817,7 +828,10 @@ class RealLoginWiringTest(trial_unittest.TestCase):
     def test_with_the_check_timer_off_a_noop_still_checks_and_no_tick_runs(self):
         from posternimap.auth import build_portal
 
-        cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS="0", POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        import dataclasses
+
+        # from_env refuses 0 with native login now (#1037 M3), so build the off state by replacement.
+        cfg = dataclasses.replace(_cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com"), imap_credential_check_seconds=0)
         server = PosternIMAP4Server()
         server.portal = build_portal(cfg)
         transport = StringTransport()
@@ -851,6 +865,52 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         before = len(self.worker.seen)
         yield defer.maybeDeferred(server._door_tick)
         yield self._assert_heard(transport, before)
+
+    def test_a_check_interval_of_zero_is_refused_with_native_login(self):
+        with self.assertRaises(ConfigError):
+            _cfg(POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS="0")
+
+    def test_a_check_interval_past_what_the_in_use_window_allows_is_refused(self):
+        from posternimap.config import DOOR_MAX_CHECK_SECONDS
+
+        self.assertEqual(DOOR_MAX_CHECK_SECONDS, 80)
+        self.assertEqual(_cfg(POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS=str(DOOR_MAX_CHECK_SECONDS)).imap_credential_check_seconds, 80)
+        with self.assertRaises(ConfigError):
+            _cfg(POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS=str(DOOR_MAX_CHECK_SECONDS + 1))
+
+    def test_the_in_use_window_arithmetic_matches_the_worker_constants(self):
+        """The two halves live in two languages; this reads the Worker source so they cannot drift."""
+        import os
+        import re
+        from posternimap import config as c
+
+        src = os.path.join(os.path.dirname(__file__), "..", "..", "..", "inbound", "src", "humancred.ts")
+        if not os.path.exists(src):
+            self.skipTest("the Worker source is not beside this test (image build)")
+        text = open(src).read()
+        win = re.search(r"DOOR_IN_USE_WINDOW_MS\s*=\s*(\d+)\s*\*\s*(\d+)\s*\*\s*1000", text)
+        thr = re.search(r"USE_WRITE_THROTTLE_MS\s*=\s*(\d+)\s*\*\s*1000", text)
+        assert win is not None and thr is not None
+        self.assertEqual(int(win.group(1)) * int(win.group(2)), c.DOOR_IN_USE_WINDOW_SECONDS)
+        self.assertEqual(int(thr.group(1)), c.DOOR_USE_WRITE_THROTTLE_SECONDS)
+        self.assertLess(c.DOOR_USE_WRITE_THROTTLE_SECONDS + c.DOOR_MAX_CHECK_MISSES * c.DOOR_MAX_CHECK_SECONDS, c.DOOR_IN_USE_WINDOW_SECONDS + 1)
+
+    def test_the_idle_timeout_defaults_to_the_rfc_floor_and_refuses_less(self):
+        self.assertEqual(_cfg().imap_idle_timeout_seconds, 1800)
+        for bad in ("1799", "0", "86401", "x"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ConfigError):
+                    _cfg(POSTERN_IMAP_IDLE_TIMEOUT_SECONDS=bad)
+        self.assertEqual(_cfg(POSTERN_IMAP_IDLE_TIMEOUT_SECONDS="3600").imap_idle_timeout_seconds, 3600)
+
+    def test_the_keepalive_and_delay_knobs(self):
+        self.assertEqual(_cfg().imap_tcp_keepalive_seconds, 60)
+        self.assertEqual(_cfg(POSTERN_IMAP_TCP_KEEPALIVE_SECONDS="0").imap_tcp_keepalive_seconds, 0)
+        with self.assertRaises(ConfigError):
+            _cfg(POSTERN_IMAP_TCP_KEEPALIVE_SECONDS="-1")
+        self.assertEqual(_cfg().imap_limit_delay_seconds, 3.0)
+        with self.assertRaises(ConfigError):
+            _cfg(POSTERN_IMAP_LIMIT_DELAY_SECONDS="61")
 
     def test_a_negative_check_interval_is_refused(self):
         with self.assertRaises(ConfigError):
@@ -931,3 +991,217 @@ class EntrypointDoorSlotTest(unittest.TestCase):
         r = self._run({"POSTERN_API_TOKEN_DOOR_FILE": "/nonexistent/door"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is not readable", r.stderr)
+
+
+# postern#1037 (TM-PN1203E-ERNST M3, M4, S1, S4): the door side of the connection limit.
+@unittest.skipUnless(HAVE_TWISTED, "twisted not installed")
+class DoorLimitTest(trial_unittest.TestCase):
+    def setUp(self):
+        self.worker = _StubWorker()
+        self.addCleanup(self.worker.stop)
+        self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com", POSTERN_IMAP_LIMIT_DELAY_SECONDS="0")
+
+    def _server(self, cfg=None, clock=None):
+        from posternimap.server import PosternIMAPFactory
+
+        factory = PosternIMAPFactory(cfg or self.cfg)
+        server = factory.buildProtocol(None)
+        if clock is not None:
+            server.callLater = clock.callLater  # before makeConnection: TimeoutMixin resets an existing call
+        transport = StringTransport()
+        server.makeConnection(transport)
+        self.addCleanup(server.setTimeout, None)
+        self.addCleanup(server._stop_door_poll)
+        return server, transport
+
+    def _login_line(self, password=PASSWORD):
+        return b'a1 LOGIN "' + LABEL.encode() + b'" "' + password.encode() + b'"\r\n'
+
+    def _pause(self, t=0.4):
+        from twisted.internet import reactor
+
+        return task.deferLater(reactor, t, lambda: None)
+
+    # --- S1: the refusal code ---
+    @defer.inlineCallbacks
+    def test_a_full_account_is_no_limit_and_a_wrong_password_is_a_plain_no(self):
+        server, transport = self._server()
+        self.worker.door_limit = True
+        server.dataReceived(self._login_line())
+        yield self._pause()
+        self.assertIn(b"a1 NO [LIMIT]", transport.value())
+        self.assertNotIn(b"LOGIN failed", transport.value())
+        server2, transport2 = self._server()
+        server2.dataReceived(self._login_line("not the password"))
+        yield self._pause()
+        self.assertIn(b"a1 NO LOGIN failed", transport2.value())
+        self.assertNotIn(b"[LIMIT]", transport2.value())
+
+    def test_the_limit_never_counts_toward_the_lockout(self):
+        from posternimap.auth import DoorLimitError, NativeDoorVerifier
+
+        v = NativeDoorVerifier(self.cfg, transport=lambda req: (200, json.dumps({"ok": False, "error": "E_DOOR_LIMIT"}).encode()))
+        with self.assertRaises(DoorLimitError):
+            v(LABEL, PASSWORD, None)
+        # CONTROL: a plain refusal is still None (a wrong password), not the limit
+        v2 = NativeDoorVerifier(self.cfg, transport=lambda req: (200, json.dumps({"ok": False}).encode()))
+        self.assertIsNone(v2(LABEL, PASSWORD, None))
+
+    @defer.inlineCallbacks
+    def test_refused_logins_never_count_toward_the_door_lockout(self):
+        """D1: more `[LIMIT]` answers than the lockout threshold, then a login with the limit lifted works."""
+        server, _t = self._server()
+        self.worker.door_limit = True
+        for _ in range(self.cfg.throttle_max_failures + 3):
+            yield self.assertFailure(server.authenticateLogin(LABEL.encode(), PASSWORD.encode()), LoginLimited)
+        self.worker.door_limit = False
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.assertIsNotNone(result, "the account was locked out by its own refusals")
+        server._stop_door_poll()
+
+    def test_any_other_worker_error_code_is_a_plain_failed_login(self):
+        """D7: only E_DOOR_LIMIT is the limit."""
+        from posternimap.auth import NativeDoorVerifier
+
+        for code in ("E_OTHER", "E_RATE_LIMITED", "", None):
+            with self.subTest(code=code):
+                body = {"ok": False} if code is None else {"ok": False, "error": code}
+                v = NativeDoorVerifier(self.cfg, transport=lambda req, b=body: (200, json.dumps(b).encode()))
+                self.assertIsNone(v(LABEL, PASSWORD, None))
+
+    @defer.inlineCallbacks
+    def test_a_first_tick_that_breaks_closes_the_connection_and_leaves_no_loop(self):
+        clock = task.Clock()
+        server, transport = self._server()
+        server._door_jitter = staticmethod(lambda: 0.1)
+        server._door_clock = clock
+        server._door_tick = lambda: 1 / 0
+        yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        for _ in range(40):
+            clock.advance(1)
+        self.flushLoggedErrors(ZeroDivisionError)
+        self.assertIn(b"* BYE", transport.value())
+        self.assertIsNone(server._door_poll)
+        self.assertEqual(clock.getDelayedCalls(), [], "a re-phased loop outlived the broken one")
+
+    # --- S2: the delay ---
+    @defer.inlineCallbacks
+    def test_the_limit_answer_waits_for_the_configured_delay(self):
+        import dataclasses
+
+        server, transport = self._server(dataclasses.replace(self.cfg, imap_limit_delay_seconds=0.6))
+        self.worker.door_limit = True
+        server.dataReceived(self._login_line())
+        yield self._pause(0.3)
+        self.assertNotIn(b"a1 NO", transport.value(), "answered before the delay")
+        yield self._pause(0.6)
+        self.assertIn(b"a1 NO [LIMIT]", transport.value())
+
+    # --- M4: the client-idle timeout ---
+    @defer.inlineCallbacks
+    def test_a_silent_connection_is_closed_and_a_busy_one_is_kept(self):
+        clock = task.Clock()
+        quiet, quiet_t = self._server(clock=clock)
+        busy, busy_t = self._server(clock=clock)
+        for srv in (quiet, busy):
+            srv.POSTAUTH_TIMEOUT = 100
+            srv.dataReceived(self._login_line())
+        yield self._pause()
+        for _ in range(3):
+            clock.advance(60)
+            busy.dataReceived(b"a2 NOOP\r\n")  # client bytes reset the idle timer
+        self.assertTrue(quiet_t.disconnecting, "a connection with no client input was not closed")
+        self.assertIn(b"BYE Autologout", quiet_t.value())
+        self.assertFalse(busy_t.disconnecting, "a connection that sent commands was closed")
+        # the close revokes the door credential (the Worker sees the logout)
+        before = len([x for x in self.worker.seen if x[1] == "/api/door/logout"])
+        quiet.connectionLost(None)
+        yield self._pause()
+        self.assertEqual(len([x for x in self.worker.seen if x[1] == "/api/door/logout"]) - before, 1)
+
+    def test_the_factory_applies_the_configured_idle_timeout_and_keepalive(self):
+        import dataclasses
+        from posternimap.server import PosternIMAPFactory
+
+        cfg = dataclasses.replace(self.cfg, imap_idle_timeout_seconds=3600, imap_tcp_keepalive_seconds=45)
+        proto = PosternIMAPFactory(cfg).buildProtocol(None)
+        self.assertEqual(proto.POSTAUTH_TIMEOUT, 3600)
+        self.assertEqual(proto._tcp_keepalive_seconds, 45)
+        self.assertEqual(PosternIMAPFactory(self.cfg).buildProtocol(None).POSTAUTH_TIMEOUT, 1800)
+
+    # --- M4: keepalive on the real accepted socket ---
+    @defer.inlineCallbacks
+    def _accepted_socket(self, keepalive):
+        import dataclasses
+        import socket
+        from twisted.internet import reactor
+        from posternimap.server import PosternIMAPFactory
+
+        cfg = dataclasses.replace(self.cfg, imap_tcp_keepalive_seconds=keepalive)
+        factory = PosternIMAPFactory(cfg)
+        made: defer.Deferred = defer.Deferred()
+        build = factory.buildProtocol
+
+        def build_and_signal(addr):
+            proto = build(addr)
+            orig = proto.connectionMade
+
+            def cm():
+                orig()
+                made.callback(proto)
+
+            proto.connectionMade = cm
+            return proto
+
+        factory.buildProtocol = build_and_signal  # type: ignore[method-assign]
+        port: Any = reactor.listenTCP(0, factory, interface="127.0.0.1")  # type: ignore[arg-type]
+        self.addCleanup(port.stopListening)
+        client = socket.create_connection(("127.0.0.1", port.getHost().port))
+        self.addCleanup(client.close)
+        proto = yield made
+        self.addCleanup(proto.setTimeout, None)
+        sock = proto.transport.getHandle()
+        defer.returnValue(sock)
+
+    @defer.inlineCallbacks
+    def test_keepalive_is_set_on_the_accepted_socket(self):
+        import socket
+
+        sock = yield self._accepted_socket(60)
+        self.assertNotEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE")
+        self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, idle), 60)
+        self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL), 15)
+        self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 4)
+
+    @defer.inlineCallbacks
+    def test_keepalive_zero_leaves_it_off(self):
+        import socket
+
+        sock = yield self._accepted_socket(0)
+        self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+
+    # --- S4: tick jitter ---
+    @defer.inlineCallbacks
+    def test_two_connections_that_log_in_together_do_not_tick_together(self):
+        clock = task.Clock()
+        ticks: dict = {}
+        servers: list = []
+        for name, frac in (("a", 0.1), ("b", 0.6)):
+            server, _t = self._server()
+            server._door_jitter = staticmethod(lambda f=frac: f)
+            server._door_clock = clock
+            server._door_tick = (lambda n=name: ticks.setdefault(n, []).append(clock.seconds()))
+            servers.append(server)
+        for server in servers:
+            yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        for _ in range(100):  # one second at a time: Clock.advance stamps every due call with the new time
+            clock.advance(1)
+        # The phase follows the draw for the life of the connection, not just the first tick:
+        # LoopingCall keeps multiples of the interval from its START, so restoring the interval
+        # alone gives a: 3, 30, 60 and b: 18, 30, 60 (ernst, REV-PN1203E-1043 S4).
+        self.assertEqual(ticks["a"][:3], [3.0, 33.0, 63.0])
+        self.assertEqual(ticks["b"][:3], [18.0, 48.0, 78.0])
+        self.assertFalse(set(ticks["a"]) & set(ticks["b"]), "two clients that logged in together share a tick time")
+        for server in servers:
+            server._stop_door_poll()
