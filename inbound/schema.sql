@@ -144,6 +144,8 @@ CREATE TABLE IF NOT EXISTS vector_ledger (
   upserted_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_vector_ledger_message ON vector_ledger(message_id);
+-- #963 (migration 0030): the semantic fresh-mail pass reads WHERE upserted_ms > ?.
+CREATE INDEX IF NOT EXISTS idx_vector_ledger_upserted ON vector_ledger(upserted_ms);
 
 -- Webmail v2 session store (#351, migration 0010). A short-lived, server-side
 -- capability grant with HttpOnly-cookie custody and instant revocation; minted by

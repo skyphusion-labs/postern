@@ -40,6 +40,12 @@ been sent; other 409 554), with fixed reply text.
   `ann-miss` verdict). Costs query latency and about 150 KB of returned vectors per query
   (768 dimensions x 50 x 4 bytes).
 
+- `mode=semantic` also returns keyword matches for mail the vector index has not processed yet
+  (Vectorize applies an upsert 2 to 4 minutes late), flagged `indexPending: true` with no score,
+  under the same viewer scope as the vector hits. The index's processing point is never exposed.
+  Migration `0030` adds an index on `vector_ledger(upserted_ms)` (additive). Default `fts` and
+  `hybrid` are unchanged (#963).
+
 ## v1.22.0
 
 MINOR (2026-12-03). One password for webmail and the IMAP door, personal API tokens, and the

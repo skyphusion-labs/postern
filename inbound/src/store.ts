@@ -322,6 +322,11 @@ export interface SearchHit {
    *  (not already inside some hit's `similar`), best first. `ids` capped at 20, `count`
    *  exact. Absent when the hit is its thread's only one. */
   threadHits?: { count: number; ids: string[] };
+  /** #963 (a), semantic mode only: `true` on a hit that came from the keyword pass over mail the
+   *  vector index has not processed yet (so it has no `score`). A boolean on purpose: the
+   *  index's processing point is estate-wide, so a timestamp here would be a cross-mailbox
+   *  activity clock (M16). Only ever set on a hit the caller may see. Absent otherwise. */
+  indexPending?: true;
 }
 
 const DEFAULT_LIMIT = 50;
@@ -3076,7 +3081,7 @@ async function searchHits(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
     case "substr":
       return substrSearch(env, q);
     case "semantic":
-      return semanticSearch(env, q);
+      return semanticSearchWithFreshMail(env, q);
     case "hybrid":
       return hybridSearch(env, q);
     default:
@@ -3571,14 +3576,146 @@ function passesViewerScope(
   return !direction || m.direction === direction;
 }
 
+/** The ONE post-hydration scope gate of the score-ranked modes: viewer/direction/lens/from
+ *  (#350/#128/#366/#403), the Bcc rule, and folder/date/attachment/seen (#354). Both the
+ *  vector hits and the #963 fresh-mail hits pass through exactly this. */
+function inSemanticScope(message: StoredMessageSummary, q: SearchQuery): boolean {
+  const viewer = q.to?.trim().toLowerCase() || undefined;
+  const fromFilter = q.from?.trim() || undefined;
+  const accountViewer = q.viewer?.trim().toLowerCase() || undefined;
+  if (!passesViewerScope(message, viewer, q.direction, fromFilter, accountViewer, q.lens)) return false;
+  if (bccToHidden(message, q)) return false;
+  return passesCommonSearchFilters(message, q);
+}
+
+// --- #963 (a): mail the vector index has not processed yet ---
+//
+// Vectorize applies an upsert asynchronously. Window 1 measured 127 to 213 s from upsert to
+// queryable (production, 2026-12-03), so a mode=semantic search missed mail from the last few
+// minutes. Semantic therefore ALSO runs a keyword pass over messages whose ledger upsert is
+// newer than the index's processing point (describe().processedUpToDatetime vs the ledger's
+// upserted_ms). The default mode (fts) and hybrid (which already has a keyword half) are
+// unchanged.
+//
+// The processing point is ESTATE-WIDE, so it is never shown to a caller (a poller would watch
+// it move whenever any mailbox gets mail: M16 of the pn1203d threat model). The hits go
+// through inSemanticScope, the same gate as the vector hits, and each carries only the
+// boolean `indexPending`.
+
+/** describe() is one binding call; semantic searches share one answer for this long. A stale
+ *  (older) processing point only widens the keyword pass, never narrows it. */
+const INDEX_PROGRESS_TTL_MS = 10_000;
+/** At most this many fresh keyword candidates are read before scope; hitting it says so. */
+const FRESH_FTS_CAP = 50;
+const indexProgressCache = new WeakMap<object, { at: number; ms: Promise<number | null> }>();
+
+async function indexProcessedUpToMs(env: Env): Promise<number | null> {
+  const key = env.VECTORIZE as unknown as object | undefined;
+  if (!key) return null;
+  const now = Date.now();
+  const hit = indexProgressCache.get(key);
+  if (hit && now - hit.at < INDEX_PROGRESS_TTL_MS) return hit.ms;
+  // A describe() failure answers null (no fresh pass) and is cached for the same TTL, so a
+  // failing binding is not retried on every search.
+  const ms = indexProgress(env).then((p) => p?.processedUpToMs ?? null, () => null);
+  indexProgressCache.set(key, { at: now, ms });
+  return ms;
+}
+
+async function semanticSearchWithFreshMail(env: Env, q: SearchQuery): Promise<Page<SearchHit>> {
+  const page = await semanticSearch(env, q);
+  if (page.degraded?.startsWith("semantic search unavailable")) return page;
+  const ftsExpr = toFtsQuery(q.q ?? "");
+  if (!ftsExpr) return page;
+  const since = await indexProcessedUpToMs(env);
+  if (since === null) return page;
+
+  // The candidate query carries the caller's SCOPE (as ftsSearch does), so the cap counts only
+  // rows this caller may see: `capped`, the time taken and whether their own fresh hit makes
+  // the page never depend on other members' mail (ernst, REV-PN1203D-1033). inSemanticScope
+  // below stays as the second gate on the hydrated rows.
+  const accountViewer = q.viewer?.trim().toLowerCase() || undefined;
+  const recipientViewer = q.to?.trim().toLowerCase() || undefined;
+  const sp = seenProjection(seenKey(q));
+  const binds: unknown[] = [ftsExpr];
+  const where: string[] = ["m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"];
+  const rv = accountViewer
+    ? accountWhere(accountViewer, q.direction, q.lens, recipientViewer)
+    : recipientWhere(recipientViewer, q.direction, q.lens);
+  if (rv.membership) {
+    where.push(rv.membership);
+    binds.push(...rv.membershipBinds);
+  }
+  const bccGuard = bccToGuard(q);
+  if (bccGuard) {
+    where.push(bccGuard.sql);
+    binds.push(...bccGuard.binds);
+  }
+  if (q.from) {
+    where.push("lower(m.from_addr) LIKE ? ESCAPE '\\'");
+    binds.push(escapeLikePattern(q.from.toLowerCase()));
+  }
+  if (rv.direction) {
+    where.push(rv.direction);
+    binds.push(...rv.directionBinds);
+  }
+  pushCommonSearchFilters(where, binds, q, { seenExpr: sp.expr, seenBinds: sp.binds });
+  where.push("m.message_id IN (SELECT message_id FROM vector_ledger WHERE upserted_ms > ?)");
+  binds.push(since, FRESH_FTS_CAP + 1);
+  let rows: { message_id: string }[];
+  try {
+    const res = await env.DB.prepare(
+      `SELECT m.message_id FROM messages m WHERE ${where.join(" AND ")} ORDER BY m.date DESC, m.id DESC LIMIT ?`,
+    )
+      .bind(...binds)
+      .all<{ message_id: string }>();
+    rows = res.results ?? [];
+  } catch {
+    // The keyword pass is an addition: its failure must not take the vector answer with it.
+    return {
+      ...page,
+      complete: false,
+      degraded: [page.degraded, "the keyword pass over mail the semantic index has not processed yet failed"].filter(Boolean).join("; "),
+    };
+  }
+  const capped = rows.length > FRESH_FTS_CAP;
+  const ids = rows.slice(0, FRESH_FTS_CAP).map((r) => r.message_id);
+  if (ids.length === 0) return page;
+
+  const have = new Set(page.items.map((h) => h.message.messageId));
+  const summaries = await summariesByIds(env, ids, seenKey(q), q.agentGuard);
+  const added: SearchHit[] = [];
+  for (const id of ids) {
+    const message = summaries.get(id);
+    if (!message || have.has(id)) continue;
+    if (!inSemanticScope(message, q)) continue;
+    added.push({ message, indexPending: true });
+  }
+  if (added.length === 0) return capped && page.complete !== false ? { ...page, complete: false } : page;
+
+  // `limit` still bounds the answer: fresh hits take at most half of it (at least one), the
+  // semantic tail makes room. Anything left out is stated, never silent.
+  const limit = clampLimit(q.limit);
+  const room = Math.min(added.length, Math.max(1, Math.floor(limit / 2)));
+  const keep = page.items.length + room > limit ? page.items.slice(0, Math.max(0, limit - room)) : page.items;
+  const taken = added.slice(0, room);
+  const out: Page<SearchHit> = { ...page, items: [...keep, ...taken] };
+  const lost = keep.length < page.items.length || taken.length < added.length || capped;
+  if (lost) {
+    out.complete = false;
+    delete out.cursor;
+    out.degraded = [page.degraded, "keyword matches for mail the semantic index has not processed yet were added; some matches were left off: raise limit or narrow the query"]
+      .filter(Boolean)
+      .join("; ");
+  }
+  return out;
+}
+
 async function semanticSearch(env: Env, q: SearchQuery, trace?: VectorTrace[]): Promise<Page<SearchHit>> {
   const limit = clampLimit(q.limit);
   const text = (q.q ?? "").trim();
   if (!text) return { items: [], cursor: null };
 
-  const viewer = q.to?.trim().toLowerCase() || undefined;
-  const fromFilter = q.from?.trim() || undefined;
-  const accountViewer = q.viewer?.trim().toLowerCase() || undefined;
   const queryVec = await embedQuery(env, text);
   // An absent AI binding is not "no matching mail": the query never ran. Answering an
   // unexplained empty page here is the purest form of the completeness lie, because zero rows
@@ -3607,11 +3744,9 @@ async function semanticSearch(env: Env, q: SearchQuery, trace?: VectorTrace[]): 
     if (!message) continue;
     // Viewer scope + direction/lens + from= (#350/#128/#366/#403): the vector index
     // is neither recipient-, sender-, nor direction-keyed, so scope the hydrated
-    // summaries with the same predicates the SQL modes push down.
-    if (!passesViewerScope(message, viewer, q.direction, fromFilter, accountViewer, q.lens)) continue;
-    if (bccToHidden(message, q)) continue;
-    // Folder/date/attachment/seen (#354): same post-hydrate gate as the SQL modes.
-    if (!passesCommonSearchFilters(message, q)) continue;
+    // summaries with the same predicates the SQL modes push down. Folder/date/attachment/seen
+    // (#354) ride in the same gate. ONE function: the #963 fresh-mail pass uses it too.
+    if (!inSemanticScope(message, q)) continue;
     items.push({ message, score: r.score });
   }
   // #813: near-ties inside a template family reorder by query-token overlap, then newest;
