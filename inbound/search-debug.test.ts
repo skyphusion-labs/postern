@@ -406,6 +406,17 @@ describe("#1038 search-debug expires on its own", () => {
     });
   }
 
+  it("M1: a day that does not exist (rolls into March) is OFF even when the rolled-over time is inside the window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-03-01T00:00:00Z"));
+    const s = await setup({ until: "2026-02-29T01:00:00Z" }); // Date.parse reads it as 2026-03-01T01:00:00Z, 1h ahead
+    expect(Date.parse("2026-02-29T01:00:00Z")).toBe(Date.parse("2026-03-01T01:00:00Z")); // the roll-over is real on this runtime
+    expect((await s.call(Q, OPERATOR)).status).toBe(404);
+    expect(s.queries).toEqual([]);
+    // CONTROL: the real time it rolls to is armed.
+    const ok = await setup({ until: "2026-03-01T01:00:00Z" });
+    expect((await ok.call(Q, OPERATOR)).status).toBe(200);
+  });
   it("M2: an expiry 2h01m ahead is OFF, 1h59m ahead is armed", async () => {
     const far = await setup({ until: untilIn(2 * H + 60_000) });
     expect((await far.call(Q, OPERATOR)).status).toBe(404);
