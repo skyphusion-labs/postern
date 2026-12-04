@@ -242,6 +242,26 @@ jobs:
             "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${NAME}/secrets")"
           node ../.github/scripts/test-only-var-preflight.mjs "$CFG" secrets.json "$STATUS"
 
+      # SEARCH_DEBUG WARNING (#1038). SEARCH_DEBUG arms the operator debug route and an
+      # environment config that still holds the armed copy would arm this release. The
+      # SEARCH_DEBUG_UNTIL expiry bounds what it arms (at most 2h, and OFF with no valid expiry),
+      # so this only WARNS, naming the variable and never the value. Suite:
+      # .github/scripts/tests/search-debug-preflight.test.sh.
+      - name: Warn when the vars about to ship name SEARCH_DEBUG
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: inbound
+        env:
+          POSTERN_INBOUND_WRANGLER: ${{ secrets.POSTERN_INBOUND_WRANGLER }}
+        run: |
+          set -eo pipefail
+          if [ -n "$POSTERN_INBOUND_WRANGLER" ]; then
+            printf "%s" "$POSTERN_INBOUND_WRANGLER" > wrangler.ci.json
+            CFG=wrangler.ci.json
+          else
+            CFG=wrangler.jsonc
+          fi
+          node ../.github/scripts/search-debug-preflight.mjs "$CFG"
+
       # The committed inbound/wrangler.jsonc is the PUBLIC template (placeholder
       # ids, postern-named, vectorize/send commented out). An operator points CI
       # at their own instance via the POSTERN_INBOUND_WRANGLER secret (the full

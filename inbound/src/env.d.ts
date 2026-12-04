@@ -208,6 +208,13 @@ interface Env {
    */
   SEARCH_DEBUG?: string;
   /**
+   * #1038: when the SEARCH_DEBUG window ends, `YYYY-MM-DDTHH:MM:SSZ` UTC and nothing else. The
+   * route is armed only while SEARCH_DEBUG is on AND this is in the future and at most 2h
+   * ahead of the Worker clock. Missing, malformed or out of range is OFF. A var, never a
+   * secret: a redeploy from the unchanged config removes it.
+   */
+  SEARCH_DEBUG_UNTIL?: string;
+  /**
    * Optional per-identity SEND registry (#28). A JSON object mapping the sha256 HEX
    * of a send token -> its bound sender identity { from, displayName? }. MANY tokens,
    * each the SAME send scope but a DISTINCT, authoritative From, so crew + released

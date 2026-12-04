@@ -14,9 +14,11 @@
 //     E_FORBIDDEN, audited): the #904 slot cannot read mail, and a query-to-ids rank
 //     oracle is a mail read by another name. Never a read token, a registry identity or a
 //     session, so webmail cannot reach it.
-//   - OFF BY DEFAULT: answers 404 unless the deploy sets SEARCH_DEBUG=1. A query plus the
-//     ids that match it is a content oracle over the whole estate, so the operator turns it
-//     on for a measurement window and off again.
+//   - OFF BY DEFAULT: answers 404 unless the deploy sets SEARCH_DEBUG=1 AND SEARCH_DEBUG_UNTIL
+//     to a UTC time (YYYY-MM-DDTHH:MM:SSZ) that is in the future and at most 2h ahead of the
+//     Worker clock (#1038). A query plus the ids that match it is a content oracle over the
+//     whole estate, so the window ends by itself; the operator still redeploys without the
+//     two vars to disarm for good.
 //   - SCORES. Until #963 (b) production queried without returnValues, so Vectorize scored
 //     approximately (developers.cloudflare.com/vectorize/best-practices/query-vectors, read
 //     2026-11-13); window 1 of #950 measured a 0.10 to 0.11 gap against the exact cosine.
@@ -50,6 +52,31 @@ function json(body: unknown, status = 200): Response {
 export function searchDebugEnabled(env: Env): boolean {
   const v = (env.SEARCH_DEBUG ?? "").trim().toLowerCase();
   return v === "1" || v === "true";
+}
+
+/** The longest window the Worker will honour, whatever the operator wrote (#1038 M2). */
+export const SEARCH_DEBUG_MAX_WINDOW_MS = 2 * 60 * 60 * 1000;
+const UNTIL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
+/** SEARCH_DEBUG_UNTIL as epoch ms, or null. Exactly YYYY-MM-DDTHH:MM:SSZ: no trim, no fraction,
+ *  no offset, and a date that rolls over (2026-02-30) is refused by writing the parsed time
+ *  back in the same form (#1038 M1). Anything else is null, which is OFF. */
+export function searchDebugUntilMs(env: Env): number | null {
+  const raw = env.SEARCH_DEBUG_UNTIL;
+  if (typeof raw !== "string" || !UNTIL_RE.test(raw)) return null;
+  const t = Date.parse(raw);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t).toISOString().replace(".000Z", "Z") === raw ? t : null;
+}
+
+/** Armed = the flag is on AND the expiry is in the future and no more than two hours ahead
+ *  of `nowMs` (the Worker's clock, read per request: nothing here is cached) (#1038). */
+export function searchDebugArmed(env: Env, nowMs: number): boolean {
+  if (!searchDebugEnabled(env)) return false;
+  const until = searchDebugUntilMs(env);
+  if (until === null) return false;
+  const ahead = until - nowMs;
+  return ahead > 0 && ahead <= SEARCH_DEBUG_MAX_WINDOW_MS;
 }
 
 function cosine(a: number[], b: number[]): number | null {
@@ -107,9 +134,16 @@ export async function handleSearchDebug(
       403,
     );
   }
-  if (!searchDebugEnabled(env)) {
+  // Read on every request, on the Worker clock (#1038 M3): the window ends by itself.
+  if (!searchDebugArmed(env, Date.now())) {
     return json(
-      { ok: false, error: "E_NOT_FOUND", message: "search debug is off on this deploy; set SEARCH_DEBUG=1 to enable it" },
+      {
+        ok: false,
+        error: "E_NOT_FOUND",
+        message: searchDebugEnabled(env)
+          ? "search debug is not armed: SEARCH_DEBUG_UNTIL is missing, malformed, expired, or more than 2h ahead"
+          : "search debug is off on this deploy; set SEARCH_DEBUG=1 and SEARCH_DEBUG_UNTIL to arm it",
+      },
       404,
     );
   }
@@ -153,7 +187,7 @@ export async function handleSearchDebug(
   await auditStatement(
     env,
     new Date().toISOString(),
-    { action: "search.debug", outcome: "ok", detail: { mode, limit, qLength: q.length, gold: gold !== undefined } },
+    { action: "search.debug", outcome: "ok", detail: { mode, limit, qLength: q.length, gold: gold !== undefined, until: env.SEARCH_DEBUG_UNTIL } },
     undefined,
     actor,
   ).run();

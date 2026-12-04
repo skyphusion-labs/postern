@@ -25,7 +25,7 @@ async function setup(armed: boolean) {
     POSTERN_API_TOKEN_ADMIN: ADMIN,
     POSTERN_API_TOKEN_READ: READ,
     POSTERN_API_TOKEN_DOOR: DOOR,
-    ...(armed ? { SEARCH_DEBUG: "1" } : {}),
+    ...(armed ? { SEARCH_DEBUG: "1", SEARCH_DEBUG_UNTIL: new Date(Math.floor(Date.now() / 1000) * 1000 + 3_600_000).toISOString().replace(".000Z", "Z") } : {}),
   });
   const call = async (path: string, init: { method?: string; token?: string; cookie?: string; body?: unknown } = {}) => {
     const headers: Record<string, string> = { "content-type": "application/json" };
