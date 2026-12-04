@@ -198,6 +198,35 @@ describe("run: end to end on a stubbed deploy", () => {
     expect(out).not.toMatch(/@mail\.example|vec-|PR run failed|skyphusion-labs/);
   });
 
+  it("S-f: stops at the first 404 from the debug route and says how many calls were answered 200", async () => {
+    const inner = deploy();
+    let answered = 0;
+    let debugCalls = 0;
+    const get = async (path: string) => {
+      if (path.startsWith("/api/admin/search-debug")) {
+        debugCalls += 1;
+        if (answered >= 3) throw new Error("GET /api/admin/search-debug failed: HTTP 404"); // the window ended
+        answered += 1;
+      }
+      return inner.get(path);
+    };
+    const res = await run(get, OPTS);
+    expect(debugCalls).toBe(4); // three answered, one 404, then nothing more
+    expect(res.stoppedAt404).toBe(true);
+    expect(res.debugAnswered).toBe(3);
+    expect(summarize(res)).toContain("debug calls answered 200: 3");
+    expect(summarize(res)).toContain("STOPPED at the first 404");
+  });
+
+  it("S-f: a full run reports every call answered and no stop", async () => {
+    const { get } = deploy();
+    const res = await run(get, OPTS);
+    expect(res.stoppedAt404).toBe(false);
+    expect(res.debugAnswered).toBe(22);
+    expect(summarize(res)).toContain("debug calls answered 200: 22");
+    expect(summarize(res)).not.toContain("STOPPED");
+  });
+
   it("an armed-off deploy (404) gives error rows and an untrusted instrument, never verdicts", async () => {
     const get = async (path: string) => {
       if (path.startsWith("/api/messages")) return { items: [cls(1, "aaaaaaa"), uniq(1)] };

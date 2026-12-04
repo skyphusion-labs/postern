@@ -1,6 +1,6 @@
 // #950 live measurement: where a semantic probe loses its gold, read from the operator
 // debug route (GET /api/admin/search-debug, #952). Read-only. Run by the operator inside a
-// SEARCH_DEBUG=1 window (OPERATIONS.md section 7):
+// SEARCH_DEBUG=1 plus SEARCH_DEBUG_UNTIL window, at most 2h (OPERATIONS.md section 7):
 //
 //   POSTERN_URL=https://mail.example POSTERN_TOKEN=<the both token> \
 //     node eval/debug950.mjs [--class-match 'PR run failed:'] [--min 8] [--controls 3] [--json]
@@ -239,6 +239,8 @@ export async function run(get, opts = DEFAULTS) {
   const familyOf = (id) => famById.get(id);
 
   const rows = [];
+  let debugAnswered = 0;
+  let stoppedAt404 = false;
   const probeKind = golds ? "gold" : "class";
   const probes = [...cls.map((m) => ({ m, kind: probeKind })), ...controls.map((m) => ({ m, kind: "control" }))];
   for (const [i, { m, kind }] of probes.entries()) {
@@ -248,9 +250,22 @@ export async function run(get, opts = DEFAULTS) {
       const qs = new URLSearchParams({ q: m.subject, gold: m.messageId, mode: c.mode, limit: String(c.limit) });
       try {
         row[c.key] = readDebug(await get(`/api/admin/search-debug?${qs}`), m.messageId, fam, familyOf);
+        debugAnswered += 1;
       } catch (e) {
         row[c.key] = { error: String(e.message ?? e) };
+        // A 404 from the debug route means it is not armed (the window ended, or it was never on).
+        // Every later call would 404 too: stop, and say how many were answered.
+        if (/HTTP 404\b/.test(String(e.message ?? e))) {
+          stoppedAt404 = true;
+          break;
+        }
       }
+    }
+    if (stoppedAt404) {
+      row.found = null;
+      row.reading = kind === "control" ? "control-FAILED" : classify(row);
+      rows.push(row);
+      break;
     }
     try {
       const s = readSearch(await get(`/api/search?${new URLSearchParams({ q: m.subject, mode: "semantic", limit: "10" })}`), m.messageId);
@@ -274,7 +289,7 @@ export async function run(get, opts = DEFAULTS) {
     row.reading = kind === "control" ? (controlOk(row) ? "control-ok" : "control-FAILED") : classify(row);
     rows.push(row);
   }
-  return { probeKind, classCandidates: candidates.length, listed: listed.length, classProbes: cls.length, controls: controls.length, goldMissing, rows };
+  return { probeKind, classCandidates: candidates.length, listed: listed.length, classProbes: cls.length, controls: controls.length, goldMissing, debugAnswered, stoppedAt404, rows };
 }
 
 /** Human summary: counts and the per-probe numbers. No content. */
@@ -284,6 +299,7 @@ export function summarize(res) {
   const kind = gold ? "gold" : "class";
   if (gold) out.push(`#963 debug: ${res.classProbes} gold probes from the gold file (${res.goldMissing ?? 0} not readable), ${res.controls} controls (window ${res.listed})`);
   else out.push(`#950 debug: ${res.classProbes} class probes (of ${res.classCandidates} FTS candidates), ${res.controls} controls (window ${res.listed})`);
+  out.push(`debug calls answered 200: ${res.debugAnswered ?? 0}${res.stoppedAt404 ? "  << STOPPED at the first 404: the debug window ended or the route is not armed; the rows after it were not read" : ""}`);
   const ctl = res.rows.filter((r) => r.kind === "control");
   const ctlOk = ctl.filter((r) => r.reading === "control-ok").length;
   out.push(`controls ok: ${ctlOk} of ${ctl.length}${ctlOk === ctl.length && ctl.length > 0 ? "" : "  << INSTRUMENT NOT TRUSTED: read nothing else"}`);

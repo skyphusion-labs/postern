@@ -67,7 +67,7 @@ function referenceRequiredScope(method: string, path: string): RouteScope | null
   if (method === "POST" && path === "/api/admin/reproject") return "admin";
   if (method === "POST" && path === "/api/admin/reconcile") return "admin";
   // #950 adds GET /api/admin/search-debug at `admin` scope (the raw Vectorize ranking,
-  // off unless SEARCH_DEBUG=1). Same deliberate-act rule as the #438 row above.
+  // off unless SEARCH_DEBUG=1 with a SEARCH_DEBUG_UNTIL at most 2h ahead). Same deliberate-act rule as the #438 row above.
   if (method === "GET" && path === "/api/admin/search-debug") return "admin";
   // #790 adds human user management at `admin` scope (contract 1.10.4). Same
   // deliberate-act rule: the users collection and every child under it, any method the

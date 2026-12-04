@@ -442,7 +442,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       return await handleReconcile(request, env);
     }
 
-    // --- admin: raw Vectorize ranking for one query (#950, OFF unless SEARCH_DEBUG=1) ---
+    // --- admin: raw Vectorize ranking for one query (#950, OFF unless SEARCH_DEBUG=1 and SEARCH_DEBUG_UNTIL is a valid time at most 2h ahead) ---
     // Operator measurement only: ids and scores, never mail content. See searchdebug.ts.
     if (request.method === "GET" && path === "/api/admin/search-debug") {
       // The SAME defaults /api/search applies, passed in so the two cannot drift.

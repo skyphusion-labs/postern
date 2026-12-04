@@ -1,5 +1,5 @@
 // #963 (a): how long a fresh message takes to become findable in semantic search. Passive and
-// read-only: it sends no mail. Run by the operator inside a SEARCH_DEBUG=1 window
+// read-only: it sends no mail. Run by the operator inside a SEARCH_DEBUG=1 plus SEARCH_DEBUG_UNTIL window (at most 2h)
 // (docs/OPERATIONS.md section 7), on a deploy whose debug route gives `index`, `serverNowMs` and
 // the gold's `upsertedMs` (#963):
 //
@@ -53,7 +53,9 @@ export async function track(get, sleep, now, opts = DEFAULTS) {
   const end = start + opts.minutes * 60_000;
   let nextList = start + opts.listEvery * 1000;
   let errors = 0;
-  while (now() < end) {
+  let debugAnswered = 0;
+  let stoppedAt404 = false;
+  while (now() < end && !stoppedAt404) {
     if (now() >= nextList) {
       nextList = now() + opts.listEvery * 1000;
       for (const m of await list()) {
@@ -66,6 +68,7 @@ export async function track(get, sleep, now, opts = DEFAULTS) {
       if (t.done) continue;
       try {
         const d = await get(`/api/admin/search-debug?${new URLSearchParams({ q: t.subject, gold: id, mode: "semantic", limit: "10" })}`);
+        debugAnswered += 1;
         const s = await get(`/api/search?${new URLSearchParams({ q: t.subject, mode: "semantic", limit: "10" })}`);
         const g = d?.gold ?? {};
         const at = typeof d?.serverNowMs === "number" ? d.serverNowMs : null;
@@ -80,8 +83,13 @@ export async function track(get, sleep, now, opts = DEFAULTS) {
           t.foundMs = at;
           t.done = true;
         }
-      } catch {
+      } catch (e) {
         errors += 1;
+        // 404 from the debug route: the window ended (or it is not armed). Stop, do not keep polling.
+        if (/HTTP 404\b/.test(String(e?.message ?? e)) && String(e?.message ?? e).includes("search-debug")) {
+          stoppedAt404 = true;
+          break;
+        }
       }
       if (!t.done && now() - t.started > opts.maxWait * 1000) {
         t.done = true;
@@ -94,7 +102,7 @@ export async function track(get, sleep, now, opts = DEFAULTS) {
     const rel = (x) => (x !== null && t.upsertedMs !== null ? Math.round((x - t.upsertedMs) / 100) / 10 : null);
     return { n: t.n, firstSeenS: rel(t.firstSeenMs), processedS: rel(t.processedMs), foundS: rel(t.foundMs), verdicts: t.verdicts, timeout: t.timeout, noUpsertTime: t.upsertedMs === null };
   });
-  return { minutes: opts.minutes, poll: opts.poll, tracked: rows.length, errors, rows };
+  return { minutes: opts.minutes, poll: opts.poll, tracked: rows.length, errors, debugAnswered, stoppedAt404, rows };
 }
 
 /** Human summary: counts, seconds, the decision row. No content. */
@@ -104,6 +112,7 @@ export function summarize(res) {
   const d = decide(found);
   const out = [];
   out.push(`#963 fresh: ${res.tracked} new messages in ${res.minutes} min (poll ${res.poll} s), ${res.errors} failed reads`);
+  out.push(`debug reads answered 200: ${res.debugAnswered ?? 0}${res.stoppedAt404 ? "  << STOPPED at the first 404: the debug window ended or the route is not armed" : ""}`);
   const noTime = res.rows.filter((r) => r.noUpsertTime).length;
   if (noTime) out.push(`messages with no upsertedMs: ${noTime}  << the deployed route predates #963, or the binding returns no mutation; deploy it first`);
   out.push(`found:     n ${found.filter((x) => x !== null).length}, p50 ${pct(found, 0.5)} s, p95 ${pct(found, 0.95)} s, max ${pct(found, 1)} s, not found in the wait ${res.rows.filter((r) => r.timeout).length}`);

@@ -22,6 +22,8 @@
 // are different answers and only one of them may be green.
 import { readFileSync } from "node:fs";
 
+import { parseFailureText } from "./forwarding-preflight.mjs";
+
 const die = (msg) => {
   console.error(`::error::artifact verification failed: ${msg}`);
   process.exit(1);
@@ -36,14 +38,14 @@ let raw;
 try {
   raw = readFileSync(jsonPath, "utf8");
 } catch (e) {
-  die(`cannot read ${jsonPath}: ${e.message}`);
+  die(`cannot read ${jsonPath}`);
 }
 
 let deployment;
 try {
   deployment = JSON.parse(raw);
 } catch (e) {
-  die(`deployment read-back is not JSON (${e.message}); wrangler output shape may have changed`);
+  die(`deployment read-back ${parseFailureText(e)}; wrangler output shape may have changed`);
 }
 
 if (!deployment || typeof deployment !== "object" || Array.isArray(deployment)) {

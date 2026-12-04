@@ -26,7 +26,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripJsonc, configVars } from "./forwarding-preflight.mjs";
+import { stripJsonc, configVars, parseFailureText, statusText } from "./forwarding-preflight.mjs";
 import { TEST_PBKDF2_ITERATIONS_VAR, testOnlyVarPresent, testOnlyVarRefusal } from "../../deploy/lib/test-only-var.mjs";
 
 function secretNamesFromBody(body) {
@@ -47,7 +47,7 @@ function main(argv) {
   try {
     config = JSON.parse(stripJsonc(readFileSync(configPath, "utf8")));
   } catch (e) {
-    console.error(`::error title=Test-only var preflight::Deploy config ${configPath} did not parse (${e.message}). REFUSING to deploy.`);
+    console.error(`::error title=Test-only var preflight::Deploy config ${configPath} ${parseFailureText(e)}. REFUSING to deploy.`);
     return 1;
   }
   const incoming = configVars(config);
@@ -60,14 +60,14 @@ function main(argv) {
   if (status === 404) {
     console.log("::notice title=Test-only var preflight::The Worker does not exist on the account yet (HTTP 404), so there is no secret list. Checking the config vars only.");
   } else if (!Number.isFinite(status) || status !== 200) {
-    console.error(`::error title=Test-only var preflight::Could not read the Worker secret list (HTTP ${statusRaw}). REFUSING to deploy: a preflight that cannot read live secrets must not pass. Fix the credential or the script name and re-run.`);
+    console.error(`::error title=Test-only var preflight::Could not read the Worker secret list (HTTP ${statusText(statusRaw)}). REFUSING to deploy: a preflight that cannot read live secrets must not pass. Fix the credential or the script name and re-run.`);
     return 1;
   } else {
     let body;
     try {
       body = JSON.parse(readFileSync(secretsPath, "utf8"));
     } catch (e) {
-      console.error(`::error title=Test-only var preflight::Worker secret list response is not JSON (${e.message}). REFUSING to deploy blind.`);
+      console.error(`::error title=Test-only var preflight::Worker secret list response ${parseFailureText(e)}. REFUSING to deploy blind.`);
       return 1;
     }
     if (body && body.success === false) {
