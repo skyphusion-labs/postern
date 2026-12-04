@@ -81,9 +81,15 @@ To roll back, restore the four secrets and unset the slot.
 
 ## Limits
 
-- 10 live personal tokens per person. 20 live door credentials per person: the 21st login
-  revokes the oldest, so a user with more than 20 open IMAP connections across devices sees the
-  oldest drop and reconnect. A door credential also ends by itself after 30 minutes idle or 24
+- 10 live personal tokens per person. 20 live door credentials per person, **across all
+  devices** (#1037). At 20, a new login evicts only a credential idle for more than 5 minutes.
+  When all 20 are in use the login is refused (`NO [LIMIT]` on IMAP, `E_DOOR_LIMIT` at the
+  Worker) and no open connection is touched. To free slots, close a client; if the connections are
+  not yours, change your password, which ends every door credential at once. At most one
+  `door.login` `refused` audit row per person per 10 minutes is written, and at most 60
+  successful door logins per person per minute are accepted. A silent connection is closed after
+  30 minutes (`POSTERN_IMAP_IDLE_TIMEOUT_SECONDS`) and a vanished client is dropped by TCP
+  keepalive, so a dead client frees its slot. A door credential also ends by itself after 30 minutes idle or 24
   hours, so every IMAP connection signs in again at least once a day.
 - A holder of the door slot can test passwords (5 per account per lock cycle by default,
   `WEBMAIL_AUTH_MAX_FAILURES`), lock any account out of webmail and IMAP, and choose the client

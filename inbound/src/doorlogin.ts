@@ -20,12 +20,17 @@ import { NATIVE_SESSION_CAPS } from "./caps";
 import { sha256Hex } from "./sendidentity";
 import { throttled, unavailable, webmailAuthBackend } from "./session";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
-import { DOOR_ABSOLUTE_MS, DOOR_CREDENTIAL_PREFIX, DOOR_CREDENTIAL_TYPE, DOOR_IDLE_MS } from "./humancred";
+import { DOOR_ABSOLUTE_MS, DOOR_CREDENTIAL_PREFIX, DOOR_CREDENTIAL_TYPE, DOOR_IDLE_MS, DOOR_IN_USE_WINDOW_MS } from "./humancred";
 
 const DOOR_ACTOR: AuditActor = { kind: "service", id: "svc_door" };
 
-/** Live door credentials one principal may hold; a login past this revokes the oldest. */
+/** Live door credentials one principal may hold. A login at the cap evicts only IDLE ones
+ *  (none used in DOOR_IN_USE_WINDOW_MS); when every one is in use it is refused (#1037). */
 export const MAX_LIVE_DOOR_CREDENTIALS = 20;
+/** Successful logins per principal per minute (#1037 S3): three full reconnects of the cap. */
+export const MAX_DOOR_LOGINS_PER_MINUTE = 3 * MAX_LIVE_DOOR_CREDENTIALS;
+/** At most one `refused` audit row per principal per this long (#1037 S2). */
+const REFUSED_AUDIT_EVERY_MS = 10 * 60 * 1000;
 /** Expired or revoked door rows removed per login, so the table never grows without a cron. */
 const PRUNE_BATCH = 50;
 const MAX_BODY = 4096;
@@ -108,7 +113,20 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
   const now = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + DOOR_ABSOLUTE_MS).toISOString();
   const idleCutoff = new Date(nowMs - DOOR_IDLE_MS).toISOString();
+  const inUseCutoff = new Date(nowMs - DOOR_IN_USE_WINDOW_MS).toISOString();
   const absoluteCutoff = new Date(nowMs - DOOR_ABSOLUTE_MS).toISOString();
+  // S3: bound successful logins per principal per minute (a login and logout loop writes two
+  // audit rows a turn). After the password verify, so a wrong password is untouched (M1). The
+  // answer is the throttled one and writes no row. The audit rows are the counter.
+  try {
+    const recent = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'door.login' AND outcome = 'ok' AND target_id = ? AND at > ?",
+    ).bind(principalId, new Date(nowMs - 60_000).toISOString()).first<{ n: number }>();
+    if ((recent?.n ?? 0) >= MAX_DOOR_LOGINS_PER_MINUTE) return throttled(60);
+  } catch (err) {
+    console.error("door login rate read failed", err instanceof Error ? err.message : String(err));
+    return unavailable();
+  }
   try {
     const results = await env.DB.batch([
       // Prune (T13): this principal's dead door rows, a bounded number per login.
@@ -116,23 +134,48 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
         "DELETE FROM credentials WHERE id IN (SELECT id FROM credentials WHERE principal_id = ? AND type = ? AND " +
           "(revoked_at IS NOT NULL OR expires_at <= ? OR COALESCE(last_used_at, created_at) <= ? OR created_at <= ?) LIMIT ?)",
       ).bind(principalId, DOOR_CREDENTIAL_TYPE, now, idleCutoff, absoluteCutoff, PRUNE_BATCH),
-      // Cap (T13): keep room for this one by revoking the oldest live credentials past the cap.
+      // Cap (T13, #1037): keep room for this one by revoking IDLE credentials only (none used in
+      // the in-use window), least recently used first, and only as many as the cap needs. A
+      // credential in use is never revoked: a dead tick loop would otherwise churn forever.
       env.DB.prepare(
-        "UPDATE credentials SET revoked_at = ? WHERE id IN (SELECT id FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL " +
-          "ORDER BY created_at ASC, id ASC LIMIT MAX(0, (SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL) - ?))",
-      ).bind(now, principalId, DOOR_CREDENTIAL_TYPE, principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS - 1),
+        "UPDATE credentials SET revoked_at = ? WHERE id IN (SELECT id FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL AND " +
+          "COALESCE(last_used_at, created_at) <= ? ORDER BY COALESCE(last_used_at, created_at) ASC, id ASC " +
+          "LIMIT MAX(0, (SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL) - ?))",
+      ).bind(now, principalId, DOOR_CREDENTIAL_TYPE, inUseCutoff, principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS - 1),
       env.DB.prepare(
         // Written only while the hash this login verified is still the stored one, in this one
         // statement: a password change that lands after the verify leaves no credential behind.
         "INSERT INTO credentials (id, principal_id, type, lookup, secret, caps, protocols, label, created_at, last_used_at, expires_at) " +
           "SELECT ?, ?, ?, ?, NULL, ?, NULL, 'imap door', ?, ?, ? " +
-          "WHERE EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0)",
+          "WHERE EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0) " +
+          // M2: the count guard is IN the insert, in the same batch, so concurrent logins cannot
+          // leave more than the cap live.
+          "AND (SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL) < ?",
       ).bind(id, principalId, DOOR_CREDENTIAL_TYPE, await sha256Hex(value), JSON.stringify(NATIVE_SESSION_CAPS), now, now, expiresAt,
-        normalizeUsername(account.username), account.secretHash ?? ""),
+        normalizeUsername(account.username), account.secretHash ?? "", principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS),
     ]);
     // The password changed (or the account was disabled) after the verify: nothing was minted,
     // and the answer is the one a wrong password gets.
-    if ((results[2]?.meta?.changes ?? 0) === 0) return authFailed();
+    if ((results[2]?.meta?.changes ?? 0) === 0) {
+      const stillValid = await env.DB.prepare("SELECT 1 AS ok FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0")
+        .bind(normalizeUsername(account.username), account.secretHash ?? "")
+        .first();
+      if (!stillValid) return authFailed();
+      // Every live credential is in use: mint nothing, revoke nothing. A refusal the door can
+      // tell from a wrong password; only reached after the password verified (M1). At most one
+      // audit row per principal per 10 minutes (S2): refusals are retried fast.
+      try {
+        await auditStatement(
+          env, now,
+          { action: "door.login", targetKind: "principal", targetId: principalId, outcome: "refused", detail: { reason: "limit" } },
+          { sql: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE action = 'door.login' AND outcome = 'refused' AND target_id = ? AND at > ?)", binds: [principalId, new Date(nowMs - REFUSED_AUDIT_EVERY_MS).toISOString()] },
+          DOOR_ACTOR,
+        ).run();
+      } catch (err) {
+        console.error("door login refusal audit write failed", err instanceof Error ? err.message : String(err));
+      }
+      return json({ ok: false, error: "E_DOOR_LIMIT", message: "too many open connections for this account; close one or change the password" });
+    }
   } catch (err) {
     console.error("door credential write failed", err instanceof Error ? err.message : String(err));
     return unavailable();

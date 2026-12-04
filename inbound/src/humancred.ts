@@ -35,6 +35,13 @@ export const DOOR_ABSOLUTE_MS = 24 * 60 * 60 * 1000;
 /** `last_used_at` is written at most this often, so a burst of requests is one write. */
 const USE_WRITE_THROTTLE_MS = 60 * 1000;
 
+/** A door credential counts as IN USE for this long after its last recorded use (#1037 M3).
+ *  It must exceed the use-write throttle above (a live connection's last_used_at can lag by
+ *  that much) plus the door's check interval plus its miss allowance
+ *  (imap/posternimap/config.py DOOR_IN_USE_WINDOW_SECONDS mirrors it and a test pins the
+ *  arithmetic). At the cap, only credentials idle longer than this are evicted. */
+export const DOOR_IN_USE_WINDOW_MS = 5 * 60 * 1000;
+
 export type HumanCredKind = "token" | "door";
 
 export interface HumanBearerHit {

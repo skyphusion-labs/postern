@@ -42,6 +42,21 @@ from . import proxyproto
 SERVICE_TOKEN_MODES = ("native", "ldap", "system")
 # The modes where the IMAP password IS the user's own Postern token: the door acts as that
 # token and no wider (never alongside a door-held service token).
+# #1037 M3. The Worker counts a door credential as IN USE for DOOR_IN_USE_WINDOW_SECONDS after
+# its last recorded use (inbound/src/humancred.ts DOOR_IN_USE_WINDOW_MS; a test pins the pair).
+# Use is recorded at most once a minute, and a connection that misses DOOR_MAX_CHECK_MISSES checks
+# in a row is closed, so a live connection's last recorded use can be as old as
+#   DOOR_USE_WRITE_THROTTLE_SECONDS + (DOOR_MAX_CHECK_MISSES * tick).
+# The tick must keep that under the window, or every live credential looks idle at the cap and
+# the churn this window exists to stop comes back.
+DOOR_IN_USE_WINDOW_SECONDS = 300
+DOOR_USE_WRITE_THROTTLE_SECONDS = 60
+DOOR_MAX_CHECK_MISSES = 3
+DOOR_MAX_CHECK_SECONDS = (DOOR_IN_USE_WINDOW_SECONDS - DOOR_USE_WRITE_THROTTLE_SECONDS) // DOOR_MAX_CHECK_MISSES
+
+# #1037 M4. RFC 3501 6.3 / 5.4: a server SHOULD NOT time a client out in under 30 minutes.
+IMAP_IDLE_TIMEOUT_FLOOR_SECONDS = 30 * 60
+
 USER_TOKEN_MODES = ("token", "fixed")
 ALL_AUTH_MODES = ("token", "fixed") + SERVICE_TOKEN_MODES
 
@@ -234,6 +249,17 @@ class Config:
     # Independent of imap_poll_seconds, so turning the mail poll off does not turn the revoke check
     # off. 0 disables the timer; a NOOP still checks.
     imap_credential_check_seconds: int = 30
+    # POSTERN_IMAP_IDLE_TIMEOUT_SECONDS (#1037 M4): a logged-in connection that sends no bytes for
+    # this long is closed (and its door credential revoked). Default and floor: 1800, the RFC 3501
+    # figure; a dead client then frees its slot instead of holding it for the life of the credential.
+    imap_idle_timeout_seconds: int = IMAP_IDLE_TIMEOUT_FLOOR_SECONDS
+    # POSTERN_IMAP_TCP_KEEPALIVE_SECONDS (#1037 M4): idle seconds before the kernel probes a silent
+    # peer (then every 15 s, 4 probes). A client that vanished without a FIN (a phone leaving wifi)
+    # is dropped in about this + 60 s. 0 leaves keepalive off.
+    imap_tcp_keepalive_seconds: int = 60
+    # POSTERN_IMAP_LIMIT_DELAY_SECONDS (#1037 S2): a login refused because the account is full is
+    # answered after this delay, so a client that retries fast does not spin the Worker.
+    imap_limit_delay_seconds: float = 3.0
 
     # POSTERN_IMAP_UIDVALIDITY: the mailbox UIDVALIDITY (RFC 3501), a positive 32-bit
     # value. Constant across reconnects so a client's cached UID->message map stays
@@ -471,6 +497,30 @@ class Config:
         imap_credential_check_seconds = _int(e, "POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS", 30)
         if imap_credential_check_seconds < 0:
             raise ConfigError("POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS must be >= 0 (0 disables the timer)")
+        if auth_mode == "native" and door_token is not None:
+            # M3: native door login only. A tick of 0 would leave an idle connection looking unused.
+            if imap_credential_check_seconds == 0:
+                raise ConfigError(
+                    "POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS=0 is refused with native login: the check is what "
+                    "tells the Worker a door credential is in use"
+                )
+            if imap_credential_check_seconds > DOOR_MAX_CHECK_SECONDS:
+                raise ConfigError(
+                    f"POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS must be <= {DOOR_MAX_CHECK_SECONDS} with native login "
+                    f"(the Worker's in-use window is {DOOR_IN_USE_WINDOW_SECONDS} s)"
+                )
+        imap_idle_timeout_seconds = _int(e, "POSTERN_IMAP_IDLE_TIMEOUT_SECONDS", IMAP_IDLE_TIMEOUT_FLOOR_SECONDS)
+        if imap_idle_timeout_seconds < IMAP_IDLE_TIMEOUT_FLOOR_SECONDS or imap_idle_timeout_seconds > 86400:
+            raise ConfigError(
+                f"POSTERN_IMAP_IDLE_TIMEOUT_SECONDS must be {IMAP_IDLE_TIMEOUT_FLOOR_SECONDS}..86400 "
+                "(RFC 3501: a server SHOULD NOT time a client out in under 30 minutes)"
+            )
+        imap_tcp_keepalive_seconds = _int(e, "POSTERN_IMAP_TCP_KEEPALIVE_SECONDS", 60)
+        if imap_tcp_keepalive_seconds < 0:
+            raise ConfigError("POSTERN_IMAP_TCP_KEEPALIVE_SECONDS must be >= 0 (0 leaves keepalive off)")
+        imap_limit_delay_seconds = _float(e, "POSTERN_IMAP_LIMIT_DELAY_SECONDS", 3.0)
+        if imap_limit_delay_seconds < 0 or imap_limit_delay_seconds > 60:
+            raise ConfigError("POSTERN_IMAP_LIMIT_DELAY_SECONDS must be 0..60")
         imap_uidvalidity = _int(e, "POSTERN_IMAP_UIDVALIDITY", 1)
         if imap_uidvalidity < 1 or imap_uidvalidity > 0xFFFFFFFF:
             raise ConfigError(
@@ -624,6 +674,9 @@ class Config:
             imap_window=imap_window,
             imap_poll_seconds=imap_poll_seconds,
             imap_credential_check_seconds=imap_credential_check_seconds,
+            imap_idle_timeout_seconds=imap_idle_timeout_seconds,
+            imap_tcp_keepalive_seconds=imap_tcp_keepalive_seconds,
+            imap_limit_delay_seconds=imap_limit_delay_seconds,
             imap_uidvalidity=imap_uidvalidity,
             measure=measure,
             imap_wire_trace=imap_wire_trace,
