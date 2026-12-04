@@ -595,6 +595,12 @@ class RealLoginWiringTest(trial_unittest.TestCase):
         self.worker = _StubWorker()
         self.addCleanup(self.worker.stop)
         self.cfg = _cfg(POSTERN_API_URL=self.worker.url, POSTERN_IMAP_VIEWER_MODE="per_account", POSTERN_IMAP_VIEWER_DOMAIN="example.com")
+        # #1037 S4 jitters the first timed tick by a random fraction of the interval. These tests
+        # count the checks they drive by hand, so a random early tick would be a stray extra miss
+        # (it failed CI once at about 1 in 60). Fix the draw to the full interval; the jitter itself
+        # is pinned in DoorLimitTest.
+        self.addCleanup(setattr, PosternIMAP4Server, "_door_jitter", PosternIMAP4Server.__dict__["_door_jitter"])
+        setattr(PosternIMAP4Server, "_door_jitter", staticmethod(lambda: 1.0))
 
     def _server(self):
         from posternimap.auth import build_portal
