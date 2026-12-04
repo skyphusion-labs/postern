@@ -53,6 +53,9 @@ function fakeVectorize() {
     describes: () => describes,
     processAll() { processed = { mutation: next, at: Date.now() + 1 }; },
     processNone() { processed = { mutation: 0, at: 1 }; },
+    // The vectors are queryable but the processing point is still old: such mail is BOTH a
+    // vector hit and a fresh-keyword candidate (the dedupe case).
+    processVectorsOnly() { processed = { mutation: next, at: 1 }; },
   };
 }
 
@@ -244,5 +247,137 @@ describe("semantic search adds keyword hits for mail the index has not processed
     s.v.processNone();
     const p = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 10, agentGuard: { agent: "agent-x", held: [] } });
     expect([p.items.length, p.complete]).toEqual([0, true]);
+  });
+});
+
+// postern#1035 (REV2-PN1203D-1033): each clause of the fresh-mail candidate SQL, the cap on the
+// caller's own rows and the dedupe, pinned ONE BY ONE. The inSemanticScope gate re-filters the
+// hydrated rows, so a missing SQL clause is invisible in the items alone; it shows only in the
+// cap. Every clause test therefore plants 51 NEWER decoys that exactly that clause excludes and
+// one OLDER wanted row: with the clause the wanted row is the whole answer and the page is
+// complete; without it the decoys fill the 50-row cap and push the wanted row out.
+describe("fresh-mail candidate SQL: one pin per clause (postern#1035)", () => {
+  const wanted = async (s: Awaited<ReturnType<typeof setup>>) => s.put("w@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
+  const decoys = async (s: Awaited<ReturnType<typeof setup>>, subject = "Zebra migration plan", body = "the zebra migration plan") => {
+    for (let i = 0; i < 51; i++) await s.put(`d${i}@x`, ALICE, subject, `${body} ${i}`);
+  };
+  const expectWantedOnly = (p: Awaited<ReturnType<typeof store.search>>) => {
+    expect(ids(p)).toEqual(["w@x"]);
+    expect(p.complete).not.toBe(false);
+    expect(p.items.every((h) => (h as { indexPending?: boolean }).indexPending === true)).toBe(true);
+  };
+
+  it("from: the sender filter is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET from_addr = 'other@x.example' WHERE message_id LIKE 'd%'");
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, from: "sender@x.example", limit: 10 }));
+  });
+
+  it("direction: the stored-direction filter is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET direction = 'outbound' WHERE message_id LIKE 'd%'");
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, direction: "inbound", limit: 10 }));
+  });
+
+  it("mailbox: the placement filter is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET mailbox = 'trash' WHERE message_id LIKE 'd%'");
+    s.v.processNone();
+    expectWantedOnly(await s.find(ALICE));
+  });
+
+  it("before: the date range is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET date = '2026-06-01T00:00:00.000Z' WHERE message_id LIKE 'd%'");
+    s.raw.exec("UPDATE messages SET date = '2026-01-01T00:00:00.000Z' WHERE message_id = 'w@x'");
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, before: "2026-02-01T00:00:00.000Z", limit: 10 }));
+  });
+
+  it("hasAttachment: the attachment filter is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("INSERT INTO attachments (message_id, filename, mime, size, r2_key) VALUES ('w@x', 'a.txt', 'text/plain', 1, 'k')");
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, hasAttachment: true, limit: 10 }));
+  });
+
+  it("seen: the seen filter is in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET seen = 1 WHERE message_id LIKE 'd%'");
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, seen: false, limit: 10 }));
+  });
+
+  it("bcc: a Bcc-only address is not a recipient the caller may filter on, in the SQL", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s);
+    s.raw.exec(`UPDATE messages SET to_addr = 'z@x.example', cc_addr = NULL, bcc_addr = '${ALICE}' WHERE message_id LIKE 'd%'`);
+    s.v.processNone();
+    expectWantedOnly(await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, to: ALICE, bccViewer: "carol@skyphusion.org", limit: 10 }));
+  });
+
+  it("MATCH: only rows that match the query are candidates", async () => {
+    const s = await setup();
+    await wanted(s);
+    await decoys(s, "Quarterly lunch menu", "sandwiches and soup");
+    s.v.processNone();
+    expectWantedOnly(await s.find(ALICE));
+  });
+
+  it("ledger: mail the index has already processed is not a candidate", async () => {
+    const s = await setup();
+    await decoys(s);
+    s.raw.exec("UPDATE messages SET date = '2026-06-01T00:00:00.000Z' WHERE message_id LIKE 'd%'");
+    s.v.processAll();
+    await new Promise((r) => setTimeout(r, 10));
+    await wanted(s);
+    s.raw.exec("UPDATE messages SET date = '2026-01-01T00:00:00.000Z' WHERE message_id = 'w@x'");
+    const p = await s.find(ALICE);
+    const pending = p.items.filter((h) => (h as { indexPending?: boolean }).indexPending === true).map((h) => h.message.messageId);
+    expect(pending).toEqual(["w@x"]);
+  });
+
+  it("cap: 50 of the caller's own fresh rows are all returned and the page is complete", async () => {
+    const s = await setup();
+    for (let i = 0; i < 50; i++) await s.put(`m${i}@x`, ALICE, "Zebra migration plan", `the zebra migration plan ${i}`);
+    s.v.processNone();
+    const p = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 200 });
+    expect(p.items.length).toBe(50);
+    expect(p.complete).not.toBe(false);
+  });
+
+  it("cap: a 51st own row is left off, the NEWEST 50 are kept, and the page says it is not complete", async () => {
+    const s = await setup();
+    for (let i = 0; i < 51; i++) await s.put(`m${i}@x`, ALICE, "Zebra migration plan", `the zebra migration plan ${i}`);
+    s.v.processNone();
+    const p = await store.search(s.env, { q: "zebra migration", mode: "semantic", viewer: ALICE, limit: 200 });
+    expect(p.items.length).toBe(50);
+    expect(ids(p)).not.toContain("m0@x");
+    expect(ids(p)).toContain("m50@x");
+    expect(p.complete).toBe(false);
+  });
+
+  it("dedupe: a message that is both a vector hit and a fresh candidate appears once, as the semantic hit", async () => {
+    const s = await setup();
+    await s.put("a1@x", ALICE, "Zebra migration plan", "the zebra migration plan is ready");
+    s.v.processVectorsOnly();
+    const p = await s.find(ALICE);
+    expect(p.items.map((h) => h.message.messageId)).toEqual(["a1@x"]);
+    expect((p.items[0] as { indexPending?: boolean }).indexPending).not.toBe(true);
   });
 });

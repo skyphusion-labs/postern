@@ -858,10 +858,31 @@ class RealLoginWiringTest(trial_unittest.TestCase):
 
     @defer.inlineCallbacks
     def test_pipelined_noops_share_one_check_in_flight(self):
+        """Under trial no reactor runs, so in_pool answers inline and the
+        first read finishes before the second NOOP starts; the 5 s reuse window then hides a
+        missing share (pn1203d mutation stayed green, postern#1035). Hold each read OPEN, as a
+        real threadpool does, so the NOOPs genuinely overlap, and count the real Worker reads."""
+        import posternimap.server as srv
+
         server, _transport, _result = yield self._revoked_after_login()
         self.worker.live.add(CRED)
+        held = []
+        real_in_pool = srv.in_pool
+
+        def open_read(fn, *args, **kwargs):
+            answer = fn(*args, **kwargs)  # the real Worker read happens now (and is counted)
+            d: defer.Deferred = defer.Deferred()
+            held.append((d, answer))
+            return d
+
+        srv.in_pool = open_read
+        self.addCleanup(setattr, srv, "in_pool", real_in_pool)
         before = self._whoami_calls()
-        yield defer.gatherResults([defer.maybeDeferred(server.do_NOOP, b"a%d" % i) for i in range(5)])
+        noops = [defer.maybeDeferred(server.do_NOOP, b"a%d" % i) for i in range(5)]
+        self.assertEqual(len(held), 1, "five overlapping NOOPs started more than one check")
+        for d, answer in held:
+            d.callback(answer)
+        yield defer.gatherResults(noops)
         self.assertEqual(self._whoami_calls() - before, 1, "five pipelined NOOPs made more than one Worker read")
 
     @defer.inlineCallbacks
