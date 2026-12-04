@@ -1228,7 +1228,7 @@ class PosternClient:
     ) -> dict[str, Any]:
         """GET /api/admin/search-debug (#950). The operator (both) token only; the
         admin-only slot is refused. 404 unless the deploy
-        sets SEARCH_DEBUG=1. The raw Vectorize matches for `q` before any fusion, the fused
+        sets SEARCH_DEBUG=1 and a SEARCH_DEBUG_UNTIL at most 2h ahead. The raw Vectorize matches for `q` before any fusion, the fused
         page from the same call, and, with `gold` (a Message-ID), where that message's own
         vectors sit. `mode` is semantic (default) or hybrid. Ids and scores only.
         """

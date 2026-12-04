@@ -260,7 +260,16 @@ jobs:
           else
             CFG=wrangler.jsonc
           fi
-          node ../.github/scripts/search-debug-preflight.mjs "$CFG"
+          # Warning-only step: a read that fails is status 000, which the script reports as UNKNOWN.
+          NAME="$(node ../.github/scripts/forwarding-preflight.mjs --script-name "$CFG" 2>/dev/null)" || NAME=""
+          STATUS=000
+          if [ -n "$NAME" ]; then
+            STATUS="$(curl -sS --max-time 30 -o secrets-sd.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${NAME}/secrets")" || STATUS=000
+          fi
+          [ -f secrets-sd.json ] || : > secrets-sd.json
+          node ../.github/scripts/search-debug-preflight.mjs "$CFG" secrets-sd.json "$STATUS"
 
       # The committed inbound/wrangler.jsonc is the PUBLIC template (placeholder
       # ids, postern-named, vectorize/send commented out). An operator points CI
@@ -296,20 +305,20 @@ jobs:
           echo "Applying D1 migrations (only un-applied ones run)"
           npx wrangler d1 migrations apply DB --remote -c "$CFG"
           echo "Deploying inbound worker"
-          npx wrangler deploy -c "$CFG" | tee deploy.out
-          # Hand the uploaded version id to the read-back step below. wrangler
-          # prints "Current Version ID: <uuid>" on a successful deploy; strip any
-          # ANSI first so a colorized line still parses. No id means no way to
-          # verify the artifact, which is a FAILED release, not a green one.
-          version_id="$(sed 's/\x1b\[[0-9;]*m//g' deploy.out \
-            | grep -Eo 'Current Version ID:[[:space:]]*[0-9a-fA-F-]{36}' \
-            | grep -Eo '[0-9a-fA-F-]{36}' | tail -1 || true)"
-          if [ -z "$version_id" ]; then
-            echo "::error::wrangler deploy printed no version id; the deployed artifact cannot be verified"
-            exit 1
+          # wrangler's output goes to a file only: its binding table carries plain var values with
+          # their line breaks, so none of it is echoed (deploy log hygiene). The log gets two lines
+          # built by deploy-log.mjs ("deploy ok", "version_id=<uuid>"). The exit status is
+          # wrangler's own, no pipe in between. No id, or more than one, fails the step: with no
+          # way to verify the artifact the release is FAILED, not green.
+          rc=0
+          npx wrangler deploy -c "$CFG" > deploy.out 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::wrangler deploy failed (exit ${rc}); its output is withheld from the log"
+            exit "$rc"
           fi
-          echo "Uploaded version ${version_id}"
-          echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
+          node ../.github/scripts/deploy-log.mjs check deploy.out > deploy.result || { cat deploy.result; exit 1; }
+          cat deploy.result
+          grep -E '^version_id=[0-9a-f-]{36}$' deploy.result >> "$GITHUB_OUTPUT"
 
       # VERIFY THE ARTIFACT, NOT THE PIPELINE (#418 item 5). A green deploy step
       # is the pipeline's opinion of itself; this reads the live deployment back
@@ -417,4 +426,4 @@ jobs:
       - name: Clean up materialized config
         if: always()
         working-directory: inbound
-        run: rm -f wrangler.ci.json migrations.pending.txt deploy.out deployment.json settings.json secrets.json
+        run: rm -f wrangler.ci.json migrations.pending.txt deploy.out deploy.result deployment.json settings.json secrets.json secrets-sd.json

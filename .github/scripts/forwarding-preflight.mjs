@@ -44,6 +44,21 @@ import { readFileSync } from "node:fs";
 
 const GATED_VARS = ["FORWARD_TO", "FORWARD_FOR"];
 
+/**
+ * Fixed text for a JSON parse failure. The parser's own message QUOTES the text it choked on,
+ * which can be a config value, so it is never printed: only a fixed phrase and, when the parser
+ * reports one, a numeric position.
+ */
+export function parseFailureText(e) {
+  const m = /position (\d+)(?: \(line \d+ column \d+\))?\s*$/.exec(String(e && e.message));
+  return m ? `is not valid JSON at position ${m[1]}` : "is not valid JSON";
+}
+
+/** An HTTP status for display: three digits or a fixed word, never free text. */
+export function statusText(raw) {
+  return /^\d{3}$/.test(String(raw)) ? String(raw) : "unreadable";
+}
+
 // Strip JSONC comments without touching string contents, then drop trailing commas.
 export function stripJsonc(text) {
   let out = "";
@@ -145,7 +160,7 @@ function main(argv) {
     try {
       cfg = JSON.parse(stripJsonc(readFileSync(argv[1], "utf8")));
     } catch (e) {
-      console.error(`::error title=Forwarding preflight::Deploy config ${argv[1]} did not parse (${e.message}).`);
+      console.error(`::error title=Forwarding preflight::Deploy config ${argv[1]} ${parseFailureText(e)}.`);
       return 1;
     }
     if (!cfg || typeof cfg.name !== "string" || !cfg.name) {
@@ -168,7 +183,7 @@ function main(argv) {
     return 0;
   }
   if (!Number.isFinite(status) || status !== 200) {
-    console.error(`::error title=Forwarding preflight::Could not read the live Worker settings (HTTP ${statusRaw}). REFUSING to deploy: a preflight that cannot read the live state must not pass, or it becomes a check that silently cannot fail. Fix the credential or the script name and re-run.`);
+    console.error(`::error title=Forwarding preflight::Could not read the live Worker settings (HTTP ${statusText(statusRaw)}). REFUSING to deploy: a preflight that cannot read the live state must not pass, or it becomes a check that silently cannot fail. Fix the credential or the script name and re-run.`);
     return 1;
   }
 
@@ -177,13 +192,13 @@ function main(argv) {
   try {
     settings = JSON.parse(readFileSync(livePath, "utf8"));
   } catch (e) {
-    console.error(`::error title=Forwarding preflight::Live settings response is not JSON (${e.message}). REFUSING to deploy blind.`);
+    console.error(`::error title=Forwarding preflight::Live settings response ${parseFailureText(e)}. REFUSING to deploy blind.`);
     return 1;
   }
   try {
     config = JSON.parse(stripJsonc(readFileSync(configPath, "utf8")));
   } catch (e) {
-    console.error(`::error title=Forwarding preflight::Deploy config ${configPath} did not parse (${e.message}). REFUSING to deploy.`);
+    console.error(`::error title=Forwarding preflight::Deploy config ${configPath} ${parseFailureText(e)}. REFUSING to deploy.`);
     return 1;
   }
 

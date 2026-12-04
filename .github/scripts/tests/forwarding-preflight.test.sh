@@ -26,6 +26,7 @@ bad() { printf "  FAIL  %s\n" "$1"; fail_count=$((fail_count + 1)); }
 # A stand-in for the estate value. Never a real address, and P1 greps for THIS string.
 SECRET_ADDR="someone@example.invalid"
 ALLOW_ADDR="alerts@example.invalid"
+PLANTED_TEXT="PLANTED-VALUE-91"
 
 mkbindings() { # mkbindings <file> <forward_to> <forward_for>
   cat > "$1" <<JSON
@@ -110,6 +111,23 @@ echo "== J: the JSONC stripper is string-aware =="
 run "$work/live_both.json" "$work/cfg_changed.jsonc" 200
 [ "$RC" -eq 0 ] && ok "J1 a config with // inside a URL still parses" || bad "J1 stripper corrupted a URL :: $OUT"
 case "$OUT" in *"changes value"*) ok "J1 a value change is reported as a notice";; *) bad "J1 change not reported :: $OUT";; esac
+
+echo "== S-c: fixed error text, never the parser message or an upstream body =="
+printf '{ "name": "postern", "vars": { "X": %s } }\n' "$PLANTED_TEXT" > "$work/cfg_unquoted.jsonc"
+run "$work/live_both.json" "$work/cfg_unquoted.jsonc" 200
+[ "$RC" -eq 1 ] && ok "F1 a non-parsing config REFUSES" || bad "F1 rc=$RC"
+case "$OUT" in *"$PLANTED_TEXT"*|*"PLANTED"*) bad "F1 printed the planted text";; *) ok "F1 fixed text, no planted value";; esac
+printf '%s said upstream\n' "$PLANTED_TEXT" > "$work/live_bodyplant.json"
+run "$work/live_bodyplant.json" "$work/cfg_both.jsonc" 200
+[ "$RC" -eq 1 ] && ok "F2 an unparseable upstream body REFUSES" || bad "F2 rc=$RC"
+case "$OUT" in *"${PLANTED_TEXT%%-*}"*|*"upstream"*) bad "F2 printed the upstream body";; *) ok "F2 fixed text, no upstream body";; esac
+OUT="$(node "$script" --script-name "$work/cfg_unquoted.jsonc" 2>&1)"; RC=$?
+case "$OUT" in *"$PLANTED_TEXT"*|*"PLANTED"*) bad "F3 --script-name printed the planted text";; *) ok "F3 --script-name mode prints fixed text";; esac
+
+# R2: the position is read only from the END of the message; a "position N" inside quoted text is not it.
+pos="$(node --input-type=module -e 'import { parseFailureText as p } from "'"$script"'"; console.log(p({ message: "Unexpected token x, \"xposition 7777777\"... is not valid JSON" }) + " | " + p({ message: "Expected , at position 12" }) + " | " + p({ message: "no digits here" }))')"
+case "$pos" in *7777777*) bad "R2 printed a position taken from the middle of the message :: $pos";; *) ok "R2 a mid-message position is ignored";; esac
+case "$pos" in *"position 12 |"*) ok "R2 a trailing position is kept";; *) bad "R2 lost the trailing position :: $pos";; esac
 
 echo "== P: PRIVACY. public repo, public logs, never print a var VALUE =="
 run "$work/live_both.json" "$work/cfg_empty.jsonc" 200

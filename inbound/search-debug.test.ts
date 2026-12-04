@@ -83,8 +83,8 @@ async function setup(opts: { debug?: string | null; until?: string | null; fille
   for (let i = 0; i < (opts.filler ?? 0); i++) {
     await put(`fill-${i}@x`, `Newsletter ${i} deploy notes`, `Weekly deploy notes number ${i} for the worker team`, `2026-10-${String((i % 28) + 1).padStart(2, "0")}T00:00:00.000Z`);
   }
-  const call = async (path: string, token: string | null) => {
-    const headers: Record<string, string> = {};
+  const call = async (path: string, token: string | null, extra: Record<string, string> = {}) => {
+    const headers: Record<string, string> = { ...extra };
     if (token) headers.authorization = `Bearer ${token}`;
     const res = await handleApi(new Request(ORIGIN + path, { method: "GET", headers }), r.env, r.ctx);
     const text = await res.text();
@@ -94,6 +94,27 @@ async function setup(opts: { debug?: string | null; until?: string | null; fille
 }
 
 const Q = "/api/admin/search-debug?q=" + encodeURIComponent("inbound worker deploy failed");
+
+// S-a (ernst S-a, REV-PN1203E-1041): the gate's clock is the Worker clock, never a request header.
+describe("#1042 S-a: the clock never comes from the request", () => {
+  it("an expired window stays 404 when the request carries Date and x-now headers inside the window", async () => {
+    const s = await setup({ until: untilIn(-60_000) });
+    const inside = new Date(Date.now() - 120_000).toISOString();
+    const res = await s.call(Q, OPERATOR, { Date: new Date(Date.now() - 120_000).toUTCString(), "x-now": inside, "x-request-time": inside, "cf-ray-time": inside });
+    expect(res.status).toBe(404);
+    expect(s.queries).toEqual([]);
+  });
+  it("a window more than 2h ahead is not armed by headers claiming a later time", async () => {
+    const s = await setup({ until: untilIn(3 * 3_600_000) });
+    const later = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    const res = await s.call(Q, OPERATOR, { Date: new Date(Date.now() + 2 * 3_600_000).toUTCString(), "x-now": later });
+    expect(res.status).toBe(404);
+  });
+  it("CONTROL: the same setup with a live window answers, so the 404s above come from the gate", async () => {
+    const s = await setup({});
+    expect((await s.call(Q, OPERATOR, { "x-now": new Date(0).toISOString() })).status).toBe(200);
+  });
+});
 
 describe("#950 search-debug is OFF by default", () => {
   it("unset SEARCH_DEBUG: the operator gets 404, and no Vectorize query runs", async () => {

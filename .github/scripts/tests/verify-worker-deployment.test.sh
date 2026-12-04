@@ -45,6 +45,7 @@ run_case() {
   local out rc
   out="$(node "$script" "$@" 2>&1)"
   rc=$?
+  OUT_LAST="$out"
   if [ "$rc" != "$want_rc" ]; then
     bad "${desc} (exit ${rc}, wanted ${want_rc})"
     printf "%s\n" "$out" | sed "s/^/        /"
@@ -71,11 +72,18 @@ run_case "missing versions key fails" \
 run_case "versions without version_id fails (shape drift)" \
   1 "shape may have changed" "${work}/noid.json" "$live_id"
 run_case "non-JSON read-back fails" \
-  1 "is not JSON" "${work}/notjson.json" "$live_id"
+  1 "is not valid JSON" "${work}/notjson.json" "$live_id"
+printf '%s said upstream\n' "PLANTED-VALUE-91" > "${work}/planted_notjson.json"
+run_case "non-JSON read-back prints fixed text only" \
+  1 "is not valid JSON" "${work}/planted_notjson.json" "$live_id"
+case "$OUT_LAST" in *PLANTED*|*upstream*) bad "R4 printed the read-back text :: $OUT_LAST";; *) ok "R4 no read-back text in the output";; esac
 run_case "JSON array instead of an object fails" \
   1 "not a deployment object" "${work}/array.json" "$live_id"
 run_case "missing file fails" \
   1 "cannot read" "${work}/absent.json" "$live_id"
+run_case "a read error prints no system message" \
+  1 "cannot read" "${work}/absent.json" "$live_id"
+case "$OUT_LAST" in *ENOENT*|*"no such file"*) bad "R4b printed the read error message :: $OUT_LAST";; *) ok "R4b no read error text in the output";; esac
 run_case "missing expected version id fails" \
   1 "usage:" "${work}/live.json"
 

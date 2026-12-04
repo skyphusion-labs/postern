@@ -67,6 +67,27 @@ describe("#963 fresh963 track", () => {
     expect(res.rows[0].verdicts[0]).toMatch(/not-yet-queryable|outranked/);
   });
 
+  it("S-f: stops at the first 404 from the debug route and says how many reads were answered 200", async () => {
+    const clock = { t: 0 };
+    const d = deploy([msg(0, 40, 8, 600), msg(1, 41, 8, 600)], clock);
+    let debugCalls = 0;
+    let answered = 0;
+    const get = async (path: string) => {
+      if (path.startsWith("/api/admin/search-debug")) {
+        debugCalls += 1;
+        if (answered >= 2) throw new Error("GET /api/admin/search-debug failed: HTTP 404");
+        answered += 1;
+      }
+      return d.get(path);
+    };
+    const res = await track(get, d.sleep, d.now, OPTS);
+    expect(debugCalls).toBe(3);
+    expect(res.stoppedAt404).toBe(true);
+    expect(res.debugAnswered).toBe(2);
+    expect(summarize(res)).toContain("debug reads answered 200: 2");
+    expect(summarize(res)).toContain("STOPPED at the first 404");
+  });
+
   it("a route without upsertedMs is said out loud, and gives no gap", async () => {
     const clock = { t: 0 };
     const d = deploy([msg(1, 10, 2, 4)], clock, { noUpsert: true });

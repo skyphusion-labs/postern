@@ -253,6 +253,8 @@ jobs:
         run: bash .github/scripts/tests/test-only-var-preflight.test.sh
       - name: SEARCH_DEBUG deploy warning (#1038)
         run: bash .github/scripts/tests/search-debug-preflight.test.sh
+      - name: deploy log shows allowlisted lines only (#1042)
+        run: bash .github/scripts/tests/deploy-log.test.sh
       - name: post-deploy principals backfill verdict logic (#901)
         run: bash .github/scripts/tests/principals-backfill.test.sh
       - name: relay Go pin skew detection (#704)

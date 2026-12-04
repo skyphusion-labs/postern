@@ -137,6 +137,16 @@ else
   bad "P3 the leak detector cannot see a known leak, so P1 is vacuous"
 fi
 
+echo "== S-c: fixed error text, never the parser message or an upstream body =="
+printf '{ "name": "postern", "vars": { "X": %s } }\n' "$PLANTED" > "$work/cfg_unquoted.jsonc"
+run "$work/cfg_unquoted.jsonc" "$work/sec_clean.json" 200
+[ "$RC" -eq 1 ] && ok "F1 a non-parsing config REFUSES" || bad "F1 rc=$RC"
+case "$OUT" in *"$PLANTED"*|*"WEAK"*) bad "F1 printed the planted text";; *) ok "F1 fixed text, no planted value";; esac
+printf '%s said upstream\n' "$PLANTED" > "$work/sec_bodyplant.json"
+run "$work/cfg_clean.jsonc" "$work/sec_bodyplant.json" 200
+[ "$RC" -eq 1 ] && ok "F2 an unparseable upstream body REFUSES" || bad "F2 rc=$RC"
+case "$OUT" in *"${PLANTED%%-*}"*|*"upstream"*) bad "F2 printed the upstream body";; *) ok "F2 fixed text, no upstream body";; esac
+
 echo "== usage =="
 OUT="$(node "$script" 2>&1)"; RC=$?
 [ "$RC" -eq 2 ] && ok "U1 missing arguments exit 2, distinct from a refusal" || bad "U1 expected rc=2 got $RC"
