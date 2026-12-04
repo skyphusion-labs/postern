@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { handleApi } from "./src/api";
@@ -30,7 +30,10 @@ function embed(text: string): number[] {
 }
 const cos = (a: number[], b: number[]) => a.reduce((s, x, i) => s + x * b[i], 0);
 
-async function setup(opts: { debug?: string | null; filler?: number; approxOffset?: number } = {}) {
+// #1038: the route is armed by SEARCH_DEBUG AND a SEARCH_DEBUG_UNTIL inside (0, 2h] of now.
+const untilIn = (ms: number) => new Date(Math.floor((Date.now() + ms) / 1000) * 1000).toISOString().replace(".000Z", "Z");
+
+async function setup(opts: { debug?: string | null; until?: string | null; filler?: number; approxOffset?: number } = {}) {
   const index = new Map<string, { id: string; values: number[]; metadata: Json }>();
   const dropped = new Set<string>();
   const queries: number[] = [];
@@ -63,6 +66,7 @@ async function setup(opts: { debug?: string | null; filler?: number; approxOffse
     POSTERN_API_TOKEN_ADMIN: ADMIN,
     POSTERN_API_TOKEN_READ: READ,
     ...(debug === null ? {} : { SEARCH_DEBUG: debug }),
+    ...(opts.until === null ? {} : { SEARCH_DEBUG_UNTIL: opts.until ?? untilIn(3_600_000) }),
   });
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) } as unknown as ExecutionContext;
@@ -228,12 +232,13 @@ describe("#950 search-debug output", () => {
   });
 
   it("audit: one search.debug row with the query length, never the query", async () => {
-    const s = await setup();
+    const until = untilIn(3_600_000);
+    const s = await setup({ until });
     await s.call(Q, OPERATOR);
     const rows = s.raw.prepare("SELECT actor_id, action, outcome, detail FROM audit_log WHERE action = 'search.debug'").all() as Json[];
     expect(rows.length).toBe(1);
     expect(rows[0].actor_id).toBe("svc_both");
-    expect(JSON.parse(rows[0].detail)).toEqual({ mode: "semantic", limit: 10, qLength: "inbound worker deploy failed".length, gold: false });
+    expect(JSON.parse(rows[0].detail)).toEqual({ mode: "semantic", limit: 10, qLength: "inbound worker deploy failed".length, gold: false, until });
     expect(rows[0].detail).not.toContain("inbound");
   });
 
@@ -355,5 +360,107 @@ describe("#950 approximate scoring: verdicts on the exact scale", () => {
     const g = best.get("deploy-2@ci")!;
     const above = [...best.entries()].filter(([id, v]) => id !== "deploy-2@ci" && v > g).length;
     expect(res.body.gold.exactRankInRaw).toBe(above + 1);
+  });
+});
+
+// postern#1038 (TM-PN1203E-ERNST M1 to M4): the route has its own end. Armed = SEARCH_DEBUG on
+// AND SEARCH_DEBUG_UNTIL a strictly formed UTC time that is in the future and at most 2h away,
+// judged on the Worker's clock at every request.
+describe("#1038 search-debug expires on its own", () => {
+  afterEach(() => vi.useRealTimers());
+  const H = 3_600_000;
+
+  it("flag on + expiry in the next hour is armed (CONTROL: the 404s below are the expiry, not the flag)", async () => {
+    const s = await setup({ until: untilIn(H) });
+    expect((await s.call(Q, OPERATOR)).status).toBe(200);
+  });
+  it("flag on + expiry in the past is 404 and runs no Vectorize query", async () => {
+    const s = await setup({ until: untilIn(-1000) });
+    const res = await s.call(Q, OPERATOR);
+    expect(res.status).toBe(404);
+    expect(s.queries).toEqual([]);
+  });
+  it("flag on + no expiry is 404", async () => {
+    const s = await setup({ until: null });
+    expect((await s.call(Q, OPERATOR)).status).toBe(404);
+    expect(s.queries).toEqual([]);
+  });
+  it("an expiry with the flag OFF arms nothing", async () => {
+    const s = await setup({ debug: null, until: untilIn(H) });
+    expect((await s.call(Q, OPERATOR)).status).toBe(404);
+  });
+
+  // M1: every string Date.parse accepts that is not exactly YYYY-MM-DDTHH:MM:SSZ is OFF.
+  const future = new Date(Date.now() + H);
+  const bad = [
+    "2026", "1", "2027-01-01", "Dec 5 2026", "2026-12-04 01:00:00", "2026-02-30T00:00:00Z",
+    future.toISOString(), // fractional seconds
+    future.toISOString().replace("Z", "+00:00"),
+    "", " " + untilIn(H), untilIn(H) + " ",
+  ];
+  for (const v of bad) {
+    it(`M1: SEARCH_DEBUG_UNTIL=${JSON.stringify(v)} is OFF with the flag on`, async () => {
+      const s = await setup({ until: v });
+      expect((await s.call(Q, OPERATOR)).status).toBe(404);
+      expect(s.queries).toEqual([]);
+    });
+  }
+
+  it("M1: a day that does not exist (rolls into March) is OFF even when the rolled-over time is inside the window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-03-01T00:00:00Z"));
+    const s = await setup({ until: "2026-02-29T01:00:00Z" }); // Date.parse reads it as 2026-03-01T01:00:00Z, 1h ahead
+    expect(Date.parse("2026-02-29T01:00:00Z")).toBe(Date.parse("2026-03-01T01:00:00Z")); // the roll-over is real on this runtime
+    expect((await s.call(Q, OPERATOR)).status).toBe(404);
+    expect(s.queries).toEqual([]);
+    // CONTROL: the real time it rolls to is armed.
+    const ok = await setup({ until: "2026-03-01T01:00:00Z" });
+    expect((await ok.call(Q, OPERATOR)).status).toBe(200);
+  });
+  it("M2: an expiry 2h01m ahead is OFF, 1h59m ahead is armed", async () => {
+    const far = await setup({ until: untilIn(2 * H + 60_000) });
+    expect((await far.call(Q, OPERATOR)).status).toBe(404);
+    const near = await setup({ until: untilIn(2 * H - 60_000) });
+    expect((await near.call(Q, OPERATOR)).status).toBe(200);
+  });
+
+  it("M3: read on every request: one env, the clock crosses the expiry, 200 then 404 with no query and no audit row", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-04T00:00:00Z"));
+    const s = await setup({ until: "2026-12-04T00:30:00Z" });
+    vi.setSystemTime(new Date("2026-12-04T00:29:59Z"));
+    expect((await s.call(Q, OPERATOR)).status).toBe(200);
+    const queriesBefore = s.queries.length;
+    const rowsBefore = (s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'search.debug'").get() as Json).n;
+    vi.setSystemTime(new Date("2026-12-04T00:30:00Z"));
+    const res = await s.call(Q, OPERATOR);
+    expect(res.status).toBe(404);
+    expect(res.body.message).toMatch(/expired|not armed/);
+    expect(s.queries.length).toBe(queriesBefore);
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'search.debug'").get() as Json).n).toBe(rowsBefore);
+  });
+
+  it("M4: the actor check is first in every state: the admin slot gets the same 403 off, armed, expired and with a bad expiry", async () => {
+    const states = [
+      { debug: null as string | null },
+      { until: untilIn(H) },
+      { until: untilIn(-1000) },
+      { until: "garbage" },
+    ];
+    for (const st of states) {
+      const s = await setup(st);
+      const res = await s.call(Q, ADMIN);
+      expect(res.status, JSON.stringify(st)).toBe(403);
+      expect(res.body.error).toBe("E_FORBIDDEN");
+      expect(s.queries).toEqual([]);
+    }
+  });
+
+  it("S4: the ok audit row records the expiry of the window the call fell in", async () => {
+    const until = untilIn(H);
+    const s = await setup({ until });
+    expect((await s.call(Q, OPERATOR)).status).toBe(200);
+    const row = s.raw.prepare("SELECT detail FROM audit_log WHERE action = 'search.debug' AND outcome = 'ok'").get() as { detail: string };
+    expect(JSON.parse(row.detail).until).toBe(until);
   });
 });

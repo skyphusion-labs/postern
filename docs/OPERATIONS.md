@@ -464,9 +464,22 @@ closing a projection window. A green walk with residual `notCurrent` is not done
 The offline recall eval (`inbound/eval/`) ranks with exact cosine kNN. Vectorize is an
 approximate index, so the eval cannot see where a live query loses a message.
 `GET /api/admin/search-debug` reads the live ranking for one query. It is OFF by default:
-the route answers 404 until the deploy sets `SEARCH_DEBUG=1`. A query plus the ids that
-match it is a content oracle over the whole mailbox, so turn it on for a measurement
-window only, then remove the var and redeploy.
+the route answers 404 until the deploy sets BOTH `SEARCH_DEBUG=1` and `SEARCH_DEBUG_UNTIL`. A
+query plus the ids that match it is a content oracle over the whole mailbox, so the window
+ends by itself (#1038):
+
+- `SEARCH_DEBUG_UNTIL` is a UTC time written exactly `YYYY-MM-DDTHH:MM:SSZ` (no fraction, no
+  offset, no spaces). Anything else is OFF.
+- The Worker judges it on its own clock at every request. The route is armed only while the
+  time is in the future and no more than 2 hours ahead. A longer window is OFF, not clipped.
+- Both are vars, never secrets. A flag with no expiry, or an expiry with no flag, arms nothing.
+- The expiry does not replace the disarm. After it passes, both names still sit in the live
+  config. Redeploy from the unchanged config (without them), then confirm the route answers
+  404 and that neither name is in the live vars or the Worker secret list.
+- Each answered call writes one `search.debug` audit row carrying the expiry; a 404 writes none.
+  So the number of `ok` rows equals the calls answered 200. There is no `index=1` read.
+- A tagged deploy that still carries `SEARCH_DEBUG` in the vars about to ship prints a warning
+  (`.github/scripts/search-debug-preflight.mjs`); the expiry bounds what such a deploy arms.
 
 ```bash
 # Needs the operator (both) token. The admin-only slot is refused (403): it cannot read mail.

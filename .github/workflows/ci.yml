@@ -251,6 +251,8 @@ jobs:
         run: bash .github/scripts/tests/forwarding-preflight.test.sh
       - name: test-only PBKDF2 override deploy gate (#909)
         run: bash .github/scripts/tests/test-only-var-preflight.test.sh
+      - name: SEARCH_DEBUG deploy warning (#1038)
+        run: bash .github/scripts/tests/search-debug-preflight.test.sh
       - name: post-deploy principals backfill verdict logic (#901)
         run: bash .github/scripts/tests/principals-backfill.test.sh
       - name: relay Go pin skew detection (#704)
