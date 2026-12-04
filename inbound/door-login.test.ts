@@ -290,11 +290,11 @@ describe("T13: pruning and the live cap", () => {
 // credentials and is REFUSED when every one is in use, instead of revoking a live connection
 // whose door then logs in again and evicts the next one.
 describe("#1037: a full account refuses instead of churning", () => {
-  const fill = async (s: Awaited<ReturnType<typeof setup>>, usedAgoMs = 1000) => {
+  const fill = async (s: Awaited<ReturnType<typeof setup>>, usedAgoMs = 1000, user = A) => {
     const creds: string[] = [];
-    for (let i = 0; i < MAX_LIVE_DOOR_CREDENTIALS; i++) creds.push(await s.doorFor(A));
+    for (let i = 0; i < MAX_LIVE_DOOR_CREDENTIALS; i++) creds.push(await s.doorFor(user));
     const t = new Date(Date.now() - usedAgoMs).toISOString();
-    s.raw.prepare("UPDATE credentials SET last_used_at = ? WHERE type = 'door' AND principal_id = ?").run(t, s.principalOf(A));
+    s.raw.prepare("UPDATE credentials SET last_used_at = ? WHERE type = 'door' AND principal_id = ?").run(t, s.principalOf(user));
     return creds;
   };
   const liveCount = (s: Awaited<ReturnType<typeof setup>>) =>
@@ -388,6 +388,29 @@ describe("#1037: a full account refuses instead of churning", () => {
     s.raw.prepare("UPDATE audit_log SET at = ? WHERE outcome = 'refused'").run(new Date(Date.now() - 11 * 60_000).toISOString());
     await s.login(A, PASSWORD, "203.0.113.9");
     expect(rows(s, "refused")).toBe(2);
+  });
+
+  // ernst REV-PN1203E-1043 W13: the limit answer is not a wrong password. Six refusals (past the
+  // lockout threshold of 5) leave the account unlocked: once a slot is free the login is 200.
+  it("W13: refused logins never count toward the account lockout", async () => {
+    const s = await setup();
+    await fill(s);
+    for (let i = 0; i < 6; i++) expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    s.raw.prepare("UPDATE credentials SET revoked_at = ? WHERE id = (SELECT id FROM credentials WHERE type = 'door' AND principal_id = ? ORDER BY id LIMIT 1)").run(new Date().toISOString(), s.principalOf(A));
+    const res = await s.login(A, PASSWORD, "203.0.113.9");
+    expect(res.status, res.text).toBe(200);
+    expect(res.body.ok).toBe(true);
+  });
+
+  // W9: the refusal audit throttle is per principal. B refused inside A's 10 minutes writes its own row.
+  it("W9: a second account's refusal inside the window is recorded too", async () => {
+    const s = await setup();
+    await fill(s);
+    await fill(s, 1000, B);
+    expect((await s.login(A, PASSWORD, "203.0.113.9")).body.error).toBe("E_DOOR_LIMIT");
+    expect((await s.login(B, PASSWORD, "203.0.113.10")).body.error).toBe("E_DOOR_LIMIT");
+    expect(rows(s, "refused")).toBe(1);
+    expect((s.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'door.login' AND outcome = 'refused' AND target_id = ?").get(s.principalOf(B)) as Json).n).toBe(1);
   });
 
   it("S3: the login past the per-minute limit is throttled and writes no row (a login/logout loop is bounded)", async () => {
@@ -681,8 +704,7 @@ describe("a password change landing between the verify and the credential insert
     const res = await s.login(A, PASSWORD, "203.0.113.9");
     expect(fired()).toBe(true);
     expect(res.status).toBe(200);
-    expect(res.body.ok).toBe(false);
-    expect(res.body.credential).toBeUndefined();
+    expect(res.body).toEqual({ ok: false }); // exactly a wrong password: no E_DOOR_LIMIT in the gap (W6)
     expect(s.doorRows(A).filter((r) => r.revoked_at === null)).toHaveLength(0);
   });
 

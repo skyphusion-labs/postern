@@ -289,9 +289,10 @@ class PosternIMAP4Server(imap4.IMAP4Server):
         self._door_poll = LoopingCall(self._door_loop_body)
         if self._door_clock is not None:
             self._door_poll.clock = self._door_clock
-        # S4: the first tick lands a random fraction of one interval after login, so clients that
-        # reconnect together after a door restart do not stay lined up on the Worker. The loop body
-        # puts the interval back to `seconds` after that first tick.
+        # S4: the first tick lands a random fraction of one interval after login, and the loop is
+        # then RE-PHASED from that tick: LoopingCall keeps its schedule on multiples of the interval
+        # from its start, so restoring the interval alone moves only the first tick and clients that
+        # reconnect together would tick together again from the second one on.
         self._door_every = seconds
         first = max(0.001, self._door_jitter() * seconds)
         self._door_poll.start(first, now=False).addErrback(self._door_poll_died)
@@ -300,18 +301,30 @@ class PosternIMAP4Server(imap4.IMAP4Server):
     _door_jitter = staticmethod(__import__("random").random)
     _door_clock = None
     _door_every = 0
+    _door_rephased = False
 
     def _door_loop_body(self):
-        poll = self._door_poll
-        if poll is not None and self._door_every:
-            poll.interval = self._door_every
+        if not self._door_rephased and self._door_poll is not None and self._door_every:
+            self._door_rephased = True
+            from twisted.internet.task import LoopingCall
+
+            old = self._door_poll
+            fresh = LoopingCall(self._door_loop_body)
+            if self._door_clock is not None:
+                fresh.clock = self._door_clock
+            self._door_poll = fresh
+            # The next tick is one full interval after THIS one, so the phase follows the draw.
+            fresh.start(self._door_every, now=False).addErrback(self._door_poll_died)
+            old.stop()
         return self._door_tick()
 
     def _door_poll_died(self, failure):
         """The tick loop itself broke (not a check inside it, which is counted). An unwatched
         connection is not a safe one: fail CLOSED."""
         log.err(failure, "postern-imap: credential check loop stopped; closing the connection")
-        self._door_poll = None
+        poll, self._door_poll = self._door_poll, None
+        if poll is not None and poll.running:
+            poll.stop()  # the re-phased loop may still be live when the first one broke
         self._bye_credential_ended()
 
     def _stop_door_poll(self):

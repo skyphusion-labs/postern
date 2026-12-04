@@ -170,7 +170,9 @@ ways via a pluggable `AuthProvider`; the IMAP proxy mirrors the same backends so
   which ends every door credential of the account. A connection that sends no bytes for 30
   minutes (`POSTERN_IMAP_IDLE_TIMEOUT_SECONDS`, the RFC 3501 floor) is closed, and TCP keepalive
   (`POSTERN_IMAP_TCP_KEEPALIVE_SECONDS`) drops a client that vanished without a FIN, so a dead
-  client frees its slot. Without the slot, `native` is unchanged. **Upgrade:** to adopt it,
+  client frees its slot. **Limit:** behind the PROXY protocol wrapper keepalive is OFF (the wrapped
+  transport has no keepalive hook), so there the bound for a vanished client is the 1800 s idle
+  timer, not keepalive. Without the slot, `native` is unchanged. **Upgrade:** to adopt it,
   set `POSTERN_API_TOKEN_DOOR` and unset the four secrets above in one change.
 - **Personal tokens in `token` / `fixed` mode (#1008).** A personal token (`pst_`, minted in
   webmail) takes the same human routes as a door credential: Drafts and APPEND without an
@@ -237,7 +239,7 @@ All config is environment-driven (no flags), so it drops into a systemd
 | `POSTERN_IMAP_POLL_SECONDS` | no | `30` | live-refresh interval while selected: re-poll the store and push EXISTS for new mail (0 = disable) |
 | `POSTERN_IMAP_CREDENTIAL_CHECK_SECONDS` | no | `30` | how often a door-credential or personal-token connection asks the Worker whether the credential still stands (`GET /api/whoami`), whatever folder is selected. Independent of the mail poll. With native login the door refuses `0` and anything above 80 (the Worker counts a credential as in use for 300 s after its last recorded use, and use is recorded at most once a minute; the first tick is jittered by up to one interval). With the other modes `0` = no timer; a NOOP still checks |
 | `POSTERN_IMAP_IDLE_TIMEOUT_SECONDS` | no | `1800` | close a logged-in connection that sends no bytes for this long (revoking its door credential). Floor 1800, the RFC 3501 figure; ceiling 86400 (#1037) |
-| `POSTERN_IMAP_TCP_KEEPALIVE_SECONDS` | no | `60` | idle seconds before the kernel probes a silent peer (then every 15 s, 4 times), so a client that left without a FIN is dropped in about this + 60 s. `0` = off (#1037) |
+| `POSTERN_IMAP_TCP_KEEPALIVE_SECONDS` | no | `60` | idle seconds before the kernel probes a silent peer (then every 15 s, 4 times), so a client that left without a FIN is dropped in about this + 60 s. `0` = off. Not applied behind the PROXY wrapper, where the 1800 s idle timer is the bound (#1037) |
 | `POSTERN_IMAP_LIMIT_DELAY_SECONDS` | no | `3` | a login refused because the account is full (`NO [LIMIT]`) is answered after this delay, 0 to 60 (#1037) |
 | `POSTERN_IMAP_MEASURE` | no | `false` | emit additive, structured `@measure` read-path diagnostics to the log (journald); behaviour-neutral, off by default (see `MEASUREMENT.md`) |
 | `POSTERN_IMAP_WIRE_TRACE` | no | `false` | log each received command line + sent response line for protocol diagnosis; LOGIN/AUTHENTICATE args redacted at capture; off by default (zero behaviour change) -- diagnostic-window use only, not a steady-state setting |

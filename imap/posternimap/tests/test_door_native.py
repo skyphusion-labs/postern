@@ -37,6 +37,7 @@ try:
 
     from posternimap.account import PosternAccount
     from posternimap.server import PosternIMAP4Server
+    from posternimap.limit import LoginLimited
 
     HAVE_TWISTED = True
 except ImportError:  # pragma: no cover
@@ -1046,6 +1047,43 @@ class DoorLimitTest(trial_unittest.TestCase):
         v2 = NativeDoorVerifier(self.cfg, transport=lambda req: (200, json.dumps({"ok": False}).encode()))
         self.assertIsNone(v2(LABEL, PASSWORD, None))
 
+    @defer.inlineCallbacks
+    def test_refused_logins_never_count_toward_the_door_lockout(self):
+        """D1: more `[LIMIT]` answers than the lockout threshold, then a login with the limit lifted works."""
+        server, _t = self._server()
+        self.worker.door_limit = True
+        for _ in range(self.cfg.throttle_max_failures + 3):
+            yield self.assertFailure(server.authenticateLogin(LABEL.encode(), PASSWORD.encode()), LoginLimited)
+        self.worker.door_limit = False
+        result = yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        self.assertIsNotNone(result, "the account was locked out by its own refusals")
+        server._stop_door_poll()
+
+    def test_any_other_worker_error_code_is_a_plain_failed_login(self):
+        """D7: only E_DOOR_LIMIT is the limit."""
+        from posternimap.auth import NativeDoorVerifier
+
+        for code in ("E_OTHER", "E_RATE_LIMITED", "", None):
+            with self.subTest(code=code):
+                body = {"ok": False} if code is None else {"ok": False, "error": code}
+                v = NativeDoorVerifier(self.cfg, transport=lambda req, b=body: (200, json.dumps(b).encode()))
+                self.assertIsNone(v(LABEL, PASSWORD, None))
+
+    @defer.inlineCallbacks
+    def test_a_first_tick_that_breaks_closes_the_connection_and_leaves_no_loop(self):
+        clock = task.Clock()
+        server, transport = self._server()
+        server._door_jitter = staticmethod(lambda: 0.1)
+        server._door_clock = clock
+        server._door_tick = lambda: 1 / 0
+        yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
+        for _ in range(40):
+            clock.advance(1)
+        self.flushLoggedErrors(ZeroDivisionError)
+        self.assertIn(b"* BYE", transport.value())
+        self.assertIsNone(server._door_poll)
+        self.assertEqual(clock.getDelayedCalls(), [], "a re-phased loop outlived the broken one")
+
     # --- S2: the delay ---
     @defer.inlineCallbacks
     def test_the_limit_answer_waits_for_the_configured_delay(self):
@@ -1157,12 +1195,13 @@ class DoorLimitTest(trial_unittest.TestCase):
             servers.append(server)
         for server in servers:
             yield server.authenticateLogin(LABEL.encode(), PASSWORD.encode())
-        for _ in range(70):  # one second at a time: Clock.advance stamps every due call with the new time
+        for _ in range(100):  # one second at a time: Clock.advance stamps every due call with the new time
             clock.advance(1)
-        self.assertEqual(ticks["a"][0], 3.0, "first tick at jitter * interval")
-        self.assertEqual(ticks["b"][0], 18.0)
-        self.assertNotEqual(ticks["a"][0], ticks["b"][0])
-        self.assertLessEqual(ticks["a"][1] - ticks["a"][0], 30.0, "after the first tick the interval is the configured one")
-        self.assertGreater(ticks["a"][1] - ticks["a"][0], 1.0)
+        # The phase follows the draw for the life of the connection, not just the first tick:
+        # LoopingCall keeps multiples of the interval from its START, so restoring the interval
+        # alone gives a: 3, 30, 60 and b: 18, 30, 60 (ernst, REV-PN1203E-1043 S4).
+        self.assertEqual(ticks["a"][:3], [3.0, 33.0, 63.0])
+        self.assertEqual(ticks["b"][:3], [18.0, 48.0, 78.0])
+        self.assertFalse(set(ticks["a"]) & set(ticks["b"]), "two clients that logged in together share a tick time")
         for server in servers:
             server._stop_door_poll()
