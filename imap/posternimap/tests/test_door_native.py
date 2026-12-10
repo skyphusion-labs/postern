@@ -1167,6 +1167,9 @@ class DoorLimitTest(trial_unittest.TestCase):
         yield self._pause()
         self.assertIn(b"a1 NO LOGIN failed", transport2.value())
         self.assertNotIn(b"[LIMIT]", transport2.value())
+        # and the wrong password COUNTED: one failure on the account, one on the global layer
+        self.assertEqual([st.failures for st in t._accounts.values()], [1])
+        self.assertEqual(t._global_count, 1)
 
     # --- S2: the delay ---
     @defer.inlineCallbacks
