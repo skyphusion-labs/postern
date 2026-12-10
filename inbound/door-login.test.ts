@@ -424,6 +424,12 @@ describe("#1037: a full account refuses instead of churning", () => {
     const over = await s.login(A, PASSWORD, "203.0.113.9");
     expect(over.status).toBe(429);
     expect(over.headers.get("retry-after")).not.toBeNull();
+    // #1044 L1: its own code, so the door can tell it from the sign-in throttle (E_RATE_LIMITED)
+    expect(over.body.error).toBe("E_LOGIN_LIMIT");
+    // #1044 L1/L3: a WRONG password at the same moment never gets that code (no oracle)
+    const wrong = await s.login(A, "not the password", "203.0.113.9");
+    expect(wrong.status).toBe(200);
+    expect(wrong.body).toEqual({ ok: false });
     expect(rows(s, "ok")).toBe(before);
     expect(liveCount(s)).toBe(0);
     // another principal is unaffected

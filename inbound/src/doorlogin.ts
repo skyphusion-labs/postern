@@ -43,6 +43,19 @@ function authFailed(): Response {
   return json({ ok: false });
 }
 
+// #1044 L1: the per-minute login limit, reached ONLY after the password verified. Its own code,
+// so the door can tell it from the sign-in throttle (`throttled()`, E_RATE_LIMITED, password NOT
+// verified) and keep counting only the second as a failed guess. Same 429 and Retry-After, so an
+// old door (which counts every 429) behaves as before.
+export const DOOR_LOGIN_LIMIT_CODE = "E_LOGIN_LIMIT";
+function loginLimited(retryAfter: number): Response {
+  const seconds = Math.max(1, Math.ceil(retryAfter));
+  return new Response(
+    JSON.stringify({ ok: false, error: DOOR_LOGIN_LIMIT_CODE, message: "too many sign-ins for this account; retry shortly", retryAfter: seconds }),
+    { status: 429, headers: { "content-type": "application/json", "retry-after": String(seconds) } },
+  );
+}
+
 export async function handleDoorLogin(request: Request, env: Env): Promise<Response> {
   // One kill switch for every human credential (Q3): the native backend must be on.
   if (webmailAuthBackend(env) !== "native") {
@@ -133,7 +146,7 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
     const recent = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'door.login' AND outcome = 'ok' AND target_id = ? AND at > ?",
     ).bind(principalId, new Date(nowMs - 60_000).toISOString()).first<{ n: number }>();
-    if ((recent?.n ?? 0) >= MAX_DOOR_LOGINS_PER_MINUTE) return throttled(60);
+    if ((recent?.n ?? 0) >= MAX_DOOR_LOGINS_PER_MINUTE) return loginLimited(60);
   } catch (err) {
     console.error("door login rate read failed", err instanceof Error ? err.message : String(err));
     return unavailable();

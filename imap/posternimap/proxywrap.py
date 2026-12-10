@@ -257,6 +257,19 @@ class _ProxyProtocolConnection(protocol.Protocol):
         t: Any = self.transport
         t.stopProducing()
 
+    # TCP socket options, by name (TM-PN1210 S3, #1044). The IMAP protocol sets these on its
+    # transport; behind this wrapper that transport is the wrapper (plain stack) or a TLS
+    # protocol whose own transport is the wrapper. Without them the AttributeError was swallowed
+    # and SO_KEEPALIVE stayed off on every proxied connection. Named on purpose: no catch-all
+    # __getattr__, so a method the wrapper does not mean to expose is still an AttributeError.
+    def setTcpKeepAlive(self, enabled) -> None:
+        t: Any = self.transport
+        t.setTcpKeepAlive(enabled)
+
+    def setTcpNoDelay(self, enabled) -> None:
+        t: Any = self.transport
+        t.setTcpNoDelay(enabled)
+
     def getHandle(self):
         # ISystemHandle delegation (some consumers reach for the raw socket); guard
         # for transports that do not provide it.
