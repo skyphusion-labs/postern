@@ -13,6 +13,8 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+**IMAP door: keepalive behind the PROXY wrapper, and the login limit is not a wrong password (#1044).** The PROXY wrapper now passes `setTcpKeepAlive` and `setTcpNoDelay` to the real socket, and the keepalive timers are set on the TCP socket under the TLS stack too, so a vanished client on a proxied connection no longer waits for the 1800 s idle timer alone. The door logs one line when it cannot set keepalive. The Worker answers the per-minute login limit with `429` and the new code `E_LOGIN_LIMIT` (only after the password verified); the door does not count that answer toward its lockout, and still counts every other `429`. An old door or an old Worker keeps the old behavior.
+
 ## v1.24.0
 
 MINOR (2026-12-04). The search debug route expires on its own (#1038), a full account refuses a door login instead of churning credentials (#1037), deploy log hygiene and fixed error text in the deploy preflights (#1042), and four pinned behaviours (#1035).

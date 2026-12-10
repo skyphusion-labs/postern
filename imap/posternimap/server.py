@@ -206,6 +206,31 @@ class PosternIMAP4Server(imap4.IMAP4Server):
     _KEEPALIVE_INTERVAL = 15
     _KEEPALIVE_COUNT = 4
 
+    def _raw_socket(self):
+        """The TCP socket under this connection, or None.
+
+        Behind the PROXY wrapper on the TLS stack, `transport.getHandle()` is the OpenSSL
+        memory-BIO object, which has no socket; walk down the transport chain to the layer
+        whose handle is a real socket."""
+        import socket
+
+        t = self.transport
+        for _ in range(4):
+            if t is None:
+                return None
+            getter = getattr(t, "getHandle", None)
+            if getter is not None:
+                try:
+                    handle = getter()
+                except (AttributeError, RuntimeError, OSError):
+                    handle = None
+                if isinstance(handle, socket.socket):
+                    return handle
+                if handle is not None and hasattr(handle, "setsockopt"):
+                    return handle  # a listenSSL transport: an SSL connection over the socket
+            t = getattr(t, "transport", None)
+        return None
+
     def _enable_tcp_keepalive(self):
         seconds = self._tcp_keepalive_seconds
         if not seconds or seconds <= 0:
@@ -214,9 +239,14 @@ class PosternIMAP4Server(imap4.IMAP4Server):
 
         try:
             self.transport.setTcpKeepAlive(1)  # type: ignore[union-attr]  # SO_KEEPALIVE
-            sock = self.transport.getHandle()  # type: ignore[union-attr]
-        except (AttributeError, RuntimeError, OSError):
-            return  # a wrapped transport without a socket handle; nothing to tune
+        except (AttributeError, RuntimeError, OSError) as exc:
+            # TM S1: never silent. This swallow hid the proxied-connection gap in #1037.
+            log.msg(f"postern-imap: could not enable TCP keepalive ({type(exc).__name__})")
+            return
+        sock = self._raw_socket()
+        if sock is None:
+            log.msg("postern-imap: TCP keepalive is on but its timers could not be set (no socket handle)")
+            return
         # Idle time: TCP_KEEPIDLE on Linux, TCP_KEEPALIVE on macOS (Python names both when present).
         idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
         for opt, value in (

@@ -300,6 +300,16 @@ class NativeDoorVerifier:
         except PosternError as exc:
             raise AuthBackendError(f"door login unreachable: {exc}") from exc
         if status == 429:
+            # #1044 L2: the Worker's per-minute LOGIN limit has its own code and is sent only after
+            # the password verified, so it is not a guess: no lockout count. Every other 429 (the
+            # sign-in throttle, E_RATE_LIMITED; no body; a body that does not parse; a code we do
+            # not know) stays a failed login, which keeps both version-skew directions safe.
+            try:
+                limited = json.loads(raw.decode("utf-8")).get("error") == "E_LOGIN_LIMIT" if raw else False
+            except (ValueError, UnicodeDecodeError, AttributeError):
+                limited = False
+            if limited:
+                raise DoorLimitError("account at its per-minute login limit")
             return None
         if status == 401:
             raise AuthBackendError("door login rejected the door slot token (door misconfig)")
