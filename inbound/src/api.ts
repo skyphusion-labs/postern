@@ -66,6 +66,7 @@ import { handleSelfService } from "./selfservice";
 import { ROUTE_SCOPES, requiredScope, scopeSatisfies, type RouteScope } from "./routes";
 import { resolveHumanBearer } from "./humancred";
 import { handleTokens } from "./humantokens";
+import { handleAppPasswords, isAppPasswordValue, smtpAuthAppPassword } from "./apppasswords";
 import { handleDoorLogin, handleDoorLogout } from "./doorlogin";
 import {
   handleSession,
@@ -522,6 +523,11 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const tres = await handleTokens(request, env, url, resolution);
       if (tres) return tres;
     }
+    // #1052: app passwords for IMAP and SMTP clients. Cookie + CSRF only, like the tokens.
+    if (path === "/api/app-passwords" || path.startsWith("/api/app-passwords/")) {
+      const ares = await handleAppPasswords(request, env, url, resolution);
+      if (ares) return ares;
+    }
     // #854 M1: the principal backfill. Operator only, POST only (its one route row).
     if (request.method === "POST" && path === "/api/admin/principals/backfill") {
       const report = await backfillPrincipals(env);
@@ -552,7 +558,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     // Operator routes past the scope gate above, so only `both` reaches them. List,
     // create (never overwrites), show, PATCH (disable / displayName / from), reset
     // password, delete. Writes that change sign-in end the user's sessions.
-    if (path === "/api/admin/users" || path.startsWith("/api/admin/users/") || path.startsWith("/api/admin/revoke-tokens/")) {
+    if (path === "/api/admin/users" || path.startsWith("/api/admin/users/") || path.startsWith("/api/admin/revoke-tokens/") || path.startsWith("/api/admin/revoke-app-passwords/")) {
       const ures = await handleUserAdmin(request, env, url);
       if (ures) return ures;
     }
@@ -2324,9 +2330,9 @@ async function smtpAuthResponse(request: Request, env: Env): Promise<Response> {
   if (!transportAuthorized(request, env)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
-  let body: { username?: unknown; secret?: unknown };
+  let body: { username?: unknown; secret?: unknown; protocol?: unknown };
   try {
-    body = (await request.json()) as { username?: unknown; secret?: unknown };
+    body = (await request.json()) as { username?: unknown; secret?: unknown; protocol?: unknown };
   } catch {
     return json({ ok: false, error: "E_VALIDATION_ERROR", message: "invalid JSON body" }, 400);
   }
@@ -2335,6 +2341,12 @@ async function smtpAuthResponse(request: Request, env: Env): Promise<Response> {
   if (!username || !secret) {
     return json({ ok: false, error: "E_FIELD_MISSING", message: "username and secret are required" }, 400);
   }
+  // #1052: a value with the app password prefix is an app password and nothing else. It is
+  // checked for the protocol the CALLER names (`protocol`: imap or smtp; absent or unknown
+  // accepts none, M3), on its own throttle key, and never reaches the main password path or
+  // its throttle row (M1, M7, S1). A main password that starts with the prefix is not
+  // accepted here; docs/ONE-PASSWORD.md states that limit.
+  if (isAppPasswordValue(secret)) return await smtpAuthAppPassword(env, username, secret, body.protocol);
   // The Worker-side throttle for this door (#409 semantics, ./auththrottle), keyed on
   // the canonical username ONLY: the caller is the relay or the IMAP door, so a
   // client-IP layer here would be the door's own address. It shares the account key

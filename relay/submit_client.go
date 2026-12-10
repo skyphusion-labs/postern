@@ -75,7 +75,9 @@ func NewSubmitClient(cfg Config) *SubmitClient {
 //   - returns ("", errAuthFailed)    on a bad credential (worker 200 {ok:false})
 //   - returns ("", err)              on any infra failure (network, 401, 5xx)
 func (c *SubmitClient) Authenticate(username, secret string) (string, error) {
-	body, err := json.Marshal(map[string]string{"username": username, "secret": secret})
+	// `protocol` is the relay's claim of which door asks (#1052): this door is SMTP. The Worker
+	// accepts an SMTP app password only with it, and fails closed when it is absent.
+	body, err := json.Marshal(map[string]string{"username": username, "secret": secret, "protocol": "smtp"})
 	if err != nil {
 		return "", fmt.Errorf("marshal auth request: %w", err)
 	}

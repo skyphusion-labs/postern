@@ -319,6 +319,7 @@
   .grant-list li { border: 1px solid var(--line); border-radius: 6px; padding: var(--sp-2); font-size: var(--fs-sm); }
   .grant-list .grant-who { font-weight: 600; overflow-wrap: anywhere; }
   .grant-list .revoke { margin-top: var(--sp-1); }
+  .app-value { display: block; margin: var(--sp-2) 0; padding: var(--sp-2); border: 1px solid var(--line-strong); border-radius: 6px; overflow-wrap: anywhere; user-select: all; }
   .audit-list li { font-size: var(--fs-xs); overflow-wrap: anywhere; }
   .audit-list .when { color: var(--muted); display: block; }
   .settings-panel .sub { margin: var(--sp-3) 0 0; font-size: var(--fs-sm); }
@@ -539,6 +540,33 @@
     </form>
     <div class="err" id="pwErr" role="alert" aria-live="assertive"></div>
     <p class="note-ok" id="pwNote" role="status"></p>
+  </div>
+  <!-- App passwords for IMAP and SMTP clients (#1052): session mode only -->
+  <div id="appSection" style="display:none">
+    <h3 id="appTitle">App passwords</h3>
+    <p class="hint">One password for each phone or mail program, so none of them holds your main password. Remove one and the others keep working. An app password signs in to IMAP and SMTP only. It never signs in to this page.</p>
+    <ul id="appList" class="grant-list" aria-labelledby="appTitle"></ul>
+    <p class="hint" id="appEmpty">None yet.</p>
+    <form id="appForm" novalidate aria-labelledby="appFormTitle">
+      <h4 id="appFormTitle" class="sub">Make an app password</h4>
+      <label for="appLabel">Name (for example, iPhone Mail)</label>
+      <input id="appLabel" maxlength="64" autocomplete="off">
+      <fieldset class="powers">
+        <legend>It may sign in to</legend>
+        <label class="check"><input type="checkbox" id="appProto_imap" checked> IMAP (read your mail)</label>
+        <label class="check"><input type="checkbox" id="appProto_smtp" checked> SMTP (send mail)</label>
+      </fieldset>
+      <label for="appPw">Your current password</label>
+      <input id="appPw" type="password" autocomplete="current-password">
+      <button type="submit" id="appSubmit">Make app password</button>
+    </form>
+    <div id="appShown" role="alert" style="display:none">
+      <p class="note-ok">Copy this now. It is shown once and cannot be shown again.</p>
+      <code id="appValue" class="app-value"></code>
+      <button type="button" id="appDone" class="link">I have copied it</button>
+    </div>
+    <div class="err" id="appErr" role="alert" aria-live="assertive"></div>
+    <p class="note-ok" id="appNote" role="status"></p>
   </div>
   <!-- Agent access to my mail (#740 S5): session mode only -->
   <div id="accessSection" style="display:none">
@@ -1509,6 +1537,7 @@
       $("settingsSession").textContent = "Session: " + state.identity.from +
         (state.identity.displayName ? " (" + state.identity.displayName + ")" : "");
       $("pwSection").style.display = "";
+      $("appSection").style.display = "";
       access.available = true; access.cursor = null;
       access.excAvailable = true; access.exclusions = [];
       setAccessVisible(true);
@@ -1519,6 +1548,7 @@
       $("settingsSession").textContent = "Session: BYO token at " + (state.origin || "(same origin)");
       // A token is not a person and has no password to change (contract 1.10.5).
       $("pwSection").style.display = "none";
+      $("appSection").style.display = "none";
       // Agent access is the human's own door: a token has no address of its own here.
       setAccessVisible(false);
     }
@@ -2051,6 +2081,99 @@
     });
   }
 
+  // --- App passwords (#1052): session mode only ---------------------------------------
+  // The label is user text: it is only ever set through the "text" path of el(), never as markup.
+  // The new value lives in one text node while the dialog is open and nowhere else: not in
+  // storage, not in a variable after it is shown, and it is removed from the page on Done, on
+  // closing Settings and on sign out. The password field is cleared after the request.
+  function clearAppValue() {
+    clear($("appValue"));
+    $("appShown").style.display = "none";
+  }
+  function appErrorText(e) {
+    if (e.status === 429) return tooManyText(0);
+    if (e.status === 401) return "The password is not correct.";
+    if (e.status === 409) return "You have the most app passwords allowed. Remove one first.";
+    return e.message || "Could not do that. Try again.";
+  }
+  function protocolsText(p) {
+    return (p || []).map(function (x) { return x.toUpperCase(); }).join(" and ");
+  }
+  function renderAppPasswords(items) {
+    var ul = $("appList");
+    clear(ul);
+    $("appEmpty").style.display = items.length > 0 ? "none" : "";
+    items.forEach(function (it) {
+      var btn = el("button", { type: "button", class: "link revoke", text: "Remove" });
+      btn.addEventListener("click", function () { removeAppPassword(it, btn); });
+      var made = whenText(it.createdAt), used = it.lastUsedAt ? whenText(it.lastUsedAt) : "";
+      ul.appendChild(el("li", {}, [
+        el("div", { class: "grant-who", text: it.label }),
+        el("div", { class: "hint", text: "Signs in to " + protocolsText(it.protocols) }),
+        el("div", { class: "hint", text: "Made " + made + (used ? ", last used " + used : ", not used yet") }),
+        btn
+      ]));
+    });
+  }
+  function loadAppPasswords() {
+    if (state.authMode !== "session") return Promise.resolve();
+    $("appErr").textContent = "";
+    return sessionCall("GET", "/api/app-passwords").then(function (body) {
+      $("appSection").style.display = "";
+      renderAppPasswords(body.items || []);
+    }).catch(function (e) {
+      // A server without the route answers 404: no section.
+      if (e.status === 404) { $("appSection").style.display = "none"; return; }
+      if (e.status === 401) { accessUnauthorized(e); return; }
+      $("appErr").textContent = "Could not load: " + e.message;
+    });
+  }
+  // Removing ends that client at its next sign-in, so it takes two clicks, like Remove access.
+  function removeAppPassword(it, btn) {
+    if (!btn.getAttribute("data-armed")) {
+      btn.setAttribute("data-armed", "1");
+      btn.textContent = "Confirm: remove";
+      setTimeout(function () {
+        if (btn.isConnected && btn.getAttribute("data-armed")) { btn.removeAttribute("data-armed"); btn.textContent = "Remove"; }
+      }, 5000);
+      return;
+    }
+    btn.disabled = true;
+    sessionCall("DELETE", "/api/app-passwords/" + encodeURIComponent(it.id)).then(function () {
+      toast("App password removed.");
+      return loadAppPasswords();
+    }).catch(function (e) {
+      if (e.status === 401) { accessUnauthorized(e); return; }
+      $("appErr").textContent = appErrorText(e);
+      btn.disabled = false;
+      if (e.status === 404) loadAppPasswords();
+    });
+  }
+  function makeAppPassword() {
+    var err = $("appErr"), note = $("appNote");
+    err.textContent = ""; note.textContent = "";
+    clearAppValue();
+    var label = $("appLabel").value.trim(), pw = $("appPw").value;
+    var protocols = ["imap", "smtp"].filter(function (p) { return $("appProto_" + p).checked; });
+    if (!label) { err.textContent = "Give it a name."; focusFirst("appLabel"); return; }
+    if (protocols.length === 0) { err.textContent = "Choose IMAP, SMTP or both."; return; }
+    if (!pw) { err.textContent = "Enter your current password."; focusFirst("appPw"); return; }
+    $("appSubmit").disabled = true;
+    sessionCall("POST", "/api/app-passwords", { label: label, protocols: protocols, password: pw }).then(function (body) {
+      $("appPw").value = "";
+      $("appLabel").value = "";
+      $("appValue").appendChild(document.createTextNode(body.appPassword));
+      $("appShown").style.display = "";
+      note.textContent = "Made. Enter it in your mail program as the password.";
+      return loadAppPasswords();
+    }).catch(function (e) {
+      $("appPw").value = "";
+      if (e.status === 401 && e.code === "E_REAUTH_REQUIRED") { accessUnauthorized(e); return; }
+      err.textContent = appErrorText(e);
+    }).then(function () { $("appSubmit").disabled = false; });
+  }
+  // --- end app passwords
+
   function changePassword() {
     var cur = $("pwCur").value, nw = $("pwNew").value, nw2 = $("pwNew2").value;
     var err = $("pwErr"), note = $("pwNote");
@@ -2118,6 +2241,7 @@
   }
 
   function sessionReset() {
+    clearAppValue();
     state.identity = null; state.caps = []; state.csrfToken = "";
     state.sendCapable = null; state.sendReason = "";
     state.items = []; state.selected = null; state.cursor = null;
@@ -3208,7 +3332,7 @@
   function setSettings(open) {
     $("settingsPanel").classList.toggle("on", open);
     $("settingsBtn").setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) { $("themeSelect").focus(); loadAccess(); }
+    if (open) { $("themeSelect").focus(); loadAccess(); loadAppPasswords(); } else { clearAppValue(); }
   }
   $("settingsBtn").addEventListener("click", function () {
     setSettings(!$("settingsPanel").classList.contains("on"));
@@ -3264,6 +3388,8 @@
   $("signinForm").addEventListener("submit", function (e) { e.preventDefault(); signIn(); });
   $("setupForm").addEventListener("submit", function (e) { e.preventDefault(); setupSubmit(); });
   $("pwForm").addEventListener("submit", function (e) { e.preventDefault(); changePassword(); });
+  $("appForm").addEventListener("submit", function (e) { e.preventDefault(); makeAppPassword(); });
+  $("appDone").addEventListener("click", function () { clearAppValue(); $("appNote").textContent = ""; });
   $("grantForm").addEventListener("submit", function (e) { e.preventDefault(); submitGrant(); });
   $("auditMore").addEventListener("click", function () { loadAudit(true); });
   Array.prototype.forEach.call(document.querySelectorAll(".pw-toggle"), function (btn) {

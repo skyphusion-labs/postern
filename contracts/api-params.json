@@ -19,9 +19,10 @@
     "smtp-auth": {
       "body": [
         "username",
-        "secret"
+        "secret",
+        "protocol"
       ],
-      "note": "the relay and the IMAP door send `secret`, as CONTRACT.md 9 documents (#829); precred-body-contract.test.ts pins the declared body to what the handler reads"
+      "note": "the relay and the IMAP door send `secret`, as CONTRACT.md 9 documents (#829); precred-body-contract.test.ts pins the declared body to what the handler reads. `protocol` (imap or smtp, #1052) is the caller's claim of which door asks: absent or unknown, an app password (`psa_` prefix) is refused and the main password works as before"
     },
     "session": {
       "body": [
@@ -288,6 +289,14 @@
         "password"
       ],
       "note": "#1008: a new value with the same label and caps; the old one is revoked in the same batch. Another principal's id is the same 404 as a missing one. Audited (token.rotate)"
+    },
+    "app-passwords-mint": {
+      "body": [
+        "label",
+        "protocols",
+        "password"
+      ],
+      "note": "#1052: mint an app password (value returned once, in `appPassword`). Re-checks the password on the sign-in throttle; protocols a non-empty subset of imap, smtp (default both); at most 10 live. Audited (app_password.mint)"
     },
     "self-audit": {
       "query": [
