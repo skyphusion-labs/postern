@@ -87,9 +87,13 @@ To roll back, restore the four secrets and unset the slot.
   Worker) and no open connection is touched. To free slots, close a client; if the connections are
   not yours, change your password, which ends every door credential at once. At most one
   `door.login` `refused` audit row per person per 10 minutes is written, and at most 60
-  successful door logins per person per minute are accepted. A silent connection is closed after
+  successful door logins per person per minute are accepted. The 61st answers `429` with the code
+  `E_LOGIN_LIMIT`, only after the password verified (a wrong password still gets `200 {ok:false}`).
+  The door answers it like the connection limit (`NO [LIMIT]`, after the same delay) and does not
+  count it toward its own lockout. Any other `429` (the sign-in throttle, `E_RATE_LIMITED`) is still
+  a failed login at the door. A silent connection is closed after
   30 minutes (`POSTERN_IMAP_IDLE_TIMEOUT_SECONDS`) and a vanished client is dropped by TCP
-  keepalive, so a dead client frees its slot (behind the PROXY wrapper keepalive is off and the bound is the 1800 s idle timer). A door credential also ends by itself after 30 minutes idle or 24
+  keepalive, so a dead client frees its slot (keepalive is also on behind the PROXY wrapper, #1044; **limit:** behind an L4 load balancer the door's TCP peer is the balancer, so keepalive proves the door-to-balancer hop only, and a vanished client frees its slot only when the balancer closes its side; the 1800 s idle timer is the bound that does not depend on the balancer). A door credential also ends by itself after 30 minutes idle or 24
   hours, so every IMAP connection signs in again at least once a day.
 - A holder of the door slot can test passwords (5 per account per lock cycle by default,
   `WEBMAIL_AUTH_MAX_FAILURES`), lock any account out of webmail and IMAP, and choose the client

@@ -192,7 +192,7 @@ export const ROUTE_TABLE: readonly RouteSpec[] = [
   // that human on the ordinary routes. A door-slot token reaches these rows and nothing else.
   { id: "door-login", method: "POST", path: "/api/door/login", match: "exact", scope: "door", auth: "bearer",
     body: ["username", "password", "clientIp"],
-    note: "#1008: runs the webmail sign-in path (account throttle, per-IP layer on clientIp, dummy hash, legacy hash rehash) and mints a door credential. 200 {ok:true, credential, identity, expiresIn}; 200 {ok:false} for a bad login (the smtp-auth convention); 429 with Retry-After; 503. Refused 403 unless WEBMAIL_AUTH_BACKEND is native" },
+    note: "#1008: runs the webmail sign-in path (account throttle, per-IP layer on clientIp, dummy hash, legacy hash rehash) and mints a door credential. 200 {ok:true, credential, identity, expiresIn}; 200 {ok:false} for a bad login (the smtp-auth convention); 429 E_RATE_LIMITED with Retry-After when the sign-in throttle refuses (password not verified); 429 E_LOGIN_LIMIT with Retry-After past 60 successful logins per minute (sent only after the password verified, #1044); 503. Refused 403 unless WEBMAIL_AUTH_BACKEND is native" },
   { id: "door-logout", method: "POST", path: "/api/door/logout", match: "exact", scope: "read", auth: "bearer",
     note: "#1008: a door credential revokes itself (the door calls it on connection close). Any other credential is 403 E_DOOR_CREDENTIAL_REQUIRED" },
   { id: "human-import", method: "POST", path: "/api/import", match: "exact", scope: "organize", auth: "bearer",

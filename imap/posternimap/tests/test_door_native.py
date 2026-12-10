@@ -240,6 +240,8 @@ class _StubWorker:
         self.passwords = {LABEL: PASSWORD}
         self.live = {CRED, HUMAN, ESTATE}
         self.door_limit = False  # when set, a correct door login answers E_DOOR_LIMIT (#1037)
+        self.login_limit = False  # when set, a CORRECT password answers 429 E_LOGIN_LIMIT (#1044 L1)
+        self.rate_limited = False  # when set, EVERY login answers 429 E_RATE_LIMITED, password unchecked
         self.whoami_status = None  # when set, /api/whoami answers this status (a Worker blip)
         self.role_queues = list(role_queues)
         self.seen: list[tuple[str, str, str, dict]] = []  # method, path, bearer, body
@@ -269,8 +271,12 @@ class _StubWorker:
                 if path == "/api/door/login":
                     if bearer != SLOT:
                         return self._answer(401, {"ok": False})
+                    if outer.rate_limited:
+                        return self._answer(429, {"ok": False, "error": "E_RATE_LIMITED", "retryAfter": 60})
                     if outer.passwords.get(body.get("username")) != body.get("password"):
                         return self._answer(200, {"ok": False})
+                    if outer.login_limit:
+                        return self._answer(429, {"ok": False, "error": "E_LOGIN_LIMIT", "retryAfter": 60})
                     if outer.door_limit:
                         return self._answer(200, {"ok": False, "error": "E_DOOR_LIMIT"})
                     return self._answer(200, {"ok": True, "credential": CRED, "identity": {"from": OWN}, "expiresIn": 1800})
@@ -1083,6 +1089,87 @@ class DoorLimitTest(trial_unittest.TestCase):
         self.assertIn(b"* BYE", transport.value())
         self.assertIsNone(server._door_poll)
         self.assertEqual(clock.getDelayedCalls(), [], "a re-phased loop outlived the broken one")
+
+    # --- #1044 L2: the per-minute login limit is not a wrong password ---
+    def _portal(self, throttle):
+        from posternimap.auth import build_portal
+
+        return build_portal(self.cfg, throttle=throttle)
+
+    def _throttle(self, **over):
+        from posternimap.throttle import AuthThrottle
+
+        kw = dict(enabled=True, max_failures=3, lockout_seconds=60.0, max_lockout_seconds=600.0, global_max_failures=5, global_window_seconds=60.0)
+        kw.update(over)
+        return AuthThrottle(**kw)  # type: ignore[arg-type]
+
+    def _creds(self, password=PASSWORD):
+        from twisted.cred.credentials import UsernamePassword
+
+        c = UsernamePassword(LABEL.encode(), password.encode())
+        c.peer_host = "198.51.100.7"  # type: ignore[attr-defined]
+        return c
+
+    @defer.inlineCallbacks
+    def test_login_limit_answers_never_count_toward_the_lockout_or_the_global_layer(self):
+        t = self._throttle()
+        portal = self._portal(t)
+        self.worker.login_limit = True
+        for _ in range(10):  # more than max_failures (3) and the global ceiling (5)
+            yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), LoginLimited)
+        self.assertTrue(t.allow(LABEL), "the account was locked by its own login-limit answers")
+        self.assertEqual(t._global_count, 0, "login-limit answers fed the GLOBAL layer")
+        self.worker.login_limit = False
+        result = yield portal.login(self._creds(), None, imap4.IAccount)
+        self.assertIsNotNone(result)
+
+    @defer.inlineCallbacks
+    def test_sign_in_throttle_429s_still_lock_the_account(self):
+        # Same status, the code the Worker has always used: still a failed guess (old and new Worker).
+        t = self._throttle()
+        portal = self._portal(t)
+        self.worker.rate_limited = True
+        for _ in range(3):
+            yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), UnauthorizedLogin)
+        self.assertFalse(t.allow(LABEL))
+        # allow() still gates the backend call: a locked account never reaches the Worker
+        seen = len(self.worker.seen)
+        yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), UnauthorizedLogin)
+        self.assertEqual(len(self.worker.seen), seen)
+
+    def test_a_429_with_no_code_or_a_foreign_code_is_a_plain_failure(self):
+        from posternimap.auth import NativeDoorVerifier
+
+        for raw in (b"", b"not json", b"{}", b"[]", json.dumps({"error": "E_OTHER"}).encode(), json.dumps({"error": "E_DOOR_LIMIT"}).encode(), json.dumps({"error": 7}).encode()):
+            with self.subTest(raw=raw):
+                v = NativeDoorVerifier(self.cfg, transport=lambda req, r=raw: (429, r))
+                self.assertIsNone(v(LABEL, PASSWORD, None))
+        v = NativeDoorVerifier(self.cfg, transport=lambda req: (429, json.dumps({"ok": False, "error": "E_LOGIN_LIMIT"}).encode()))
+        from posternimap.auth import DoorLimitError
+
+        with self.assertRaises(DoorLimitError):
+            v(LABEL, PASSWORD, None)
+
+    @defer.inlineCallbacks
+    def test_l3_through_imap_login_right_password_is_limit_wrong_password_is_plain_and_counts(self):
+        t = self._throttle(max_failures=5)
+        server, transport = self._server()
+        server.portal = self._portal(t)
+        self.worker.login_limit = True
+        server.dataReceived(self._login_line())
+        yield self._pause()
+        self.assertIn(b"a1 NO [LIMIT]", transport.value())
+        self.assertTrue(t.allow(LABEL))
+        self.assertEqual(t._global_count, 0)
+        server2, transport2 = self._server()
+        server2.portal = self._portal(t)
+        server2.dataReceived(self._login_line("not the password"))
+        yield self._pause()
+        self.assertIn(b"a1 NO LOGIN failed", transport2.value())
+        self.assertNotIn(b"[LIMIT]", transport2.value())
+        # and the wrong password COUNTED: one failure on the account, one on the global layer
+        self.assertEqual([st.failures for st in t._accounts.values()], [1])
+        self.assertEqual(t._global_count, 1)
 
     # --- S2: the delay ---
     @defer.inlineCallbacks
