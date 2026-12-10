@@ -25,6 +25,7 @@ import {
   usernameProblem,
 } from "./smtpcreds";
 import { revokeTokensOf } from "./humantokens";
+import { revokeAllStatements } from "./apppasswords";
 import { auditStatement, OPERATOR_ACTOR } from "./adminkit";
 import { allowedFromDomain } from "./fromdomain";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
@@ -144,6 +145,13 @@ export async function handleUserAdmin(request: Request, env: Env, url: URL): Pro
     if (revokeTokens) {
       if (m !== "POST") return json({ ok: false, error: "method_not_allowed", message: "POST only" }, 405);
       return await revokeUserTokens(env, pathUser(revokeTokens[1]));
+    }
+    // #1052: the operator lever for app passwords; touches app passwords and the door
+    // credentials made from them, nothing else.
+    const revokeApps = /^\/api\/admin\/revoke-app-passwords\/([^/]+)$/.exec(path);
+    if (revokeApps) {
+      if (m !== "POST") return json({ ok: false, error: "method_not_allowed", message: "POST only" }, 405);
+      return await revokeUserAppPasswords(env, pathUser(revokeApps[1]));
     }
     const match = USER_PATH.exec(path);
     if (!match) return null;
@@ -304,6 +312,21 @@ async function revokeUserTokens(env: Env, username: string): Promise<Response> {
   ]);
   const revoked = results[0]?.meta?.changes ?? 0;
   return json({ ok: true, username, revoked });
+}
+
+/** Revoke every app password of one user, and the door credentials made from them (#1052 M6, M10).
+ *  The account, its sessions, its password and its tokens are untouched. One audit row in the batch. */
+async function revokeUserAppPasswords(env: Env, username: string): Promise<Response> {
+  const principal = await env.DB.prepare(
+    "SELECT principal_id FROM credentials WHERE type = 'password' AND lookup = ? AND revoked_at IS NULL LIMIT 1",
+  )
+    .bind(username)
+    .first<{ principal_id: string }>();
+  if (!principal) throw notFound();
+  const results = await env.DB.batch(
+    revokeAllStatements(env, principal.principal_id, now(), "user.revoke_app_passwords", OPERATOR_ACTOR.kind, OPERATOR_ACTOR.id, { kind: "user", id: username }),
+  );
+  return json({ ok: true, username, revoked: results[0]?.meta?.changes ?? 0 });
 }
 
 async function deleteUser(env: Env, username: string): Promise<Response> {

@@ -20,6 +20,7 @@ import { NATIVE_SESSION_CAPS } from "./caps";
 import { sha256Hex } from "./sendidentity";
 import { throttled, unavailable, webmailAuthBackend } from "./session";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
+import { appAttemptKeys, appDoorLabel, authenticateAppPassword, isAppPasswordValue } from "./apppasswords";
 import { DOOR_ABSOLUTE_MS, DOOR_CREDENTIAL_PREFIX, DOOR_CREDENTIAL_TYPE, DOOR_IDLE_MS, DOOR_IN_USE_WINDOW_MS } from "./humancred";
 
 const DOOR_ACTOR: AuditActor = { kind: "service", id: "svc_door" };
@@ -80,7 +81,11 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
   }
   const clientIp = typeof body.clientIp === "string" && CLIENT_IP_RE.test(body.clientIp.trim()) ? body.clientIp.trim() : "";
 
-  const keys = attemptKeysFor(username, clientIp);
+  // #1052: a value with the app password prefix is an app password and nothing else here. It
+  // is checked for IMAP (always), on its OWN throttle key, and never reaches the main password
+  // verify or its throttle row (M1, M7, S1).
+  const viaApp = isAppPasswordValue(password);
+  const keys = viaApp ? appAttemptKeys(username, clientIp) : attemptKeysFor(username, clientIp);
   let gate;
   try {
     gate = await gateAttempt(env, keys);
@@ -90,8 +95,14 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
   if (!gate.allowed) return throttled(gate.retryAfter);
 
   let account;
+  let app: Awaited<ReturnType<typeof authenticateAppPassword>> = null;
   try {
-    account = await authenticateAccount(env, username, password);
+    if (viaApp) {
+      app = await authenticateAppPassword(env, username, password, "imap");
+      account = app ? { username: app.username, fromAddr: app.fromAddr, displayName: app.displayName, secretHash: "" } : null;
+    } else {
+      account = await authenticateAccount(env, username, password);
+    }
   } catch (err) {
     await releaseAttempt(env, gate).catch(() => {});
     throw err;
@@ -112,7 +123,7 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
 
   let principalId: string | null = null;
   try {
-    principalId = await ensureHumanPrincipal(env, account.username);
+    principalId = app ? app.principalId : await ensureHumanPrincipal(env, account.username);
   } catch (err) {
     console.error("door login principal lookup failed", err instanceof Error ? err.message : String(err));
   }
@@ -159,20 +170,29 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
         // Written only while the hash this login verified is still the stored one, in this one
         // statement: a password change that lands after the verify leaves no credential behind.
         "INSERT INTO credentials (id, principal_id, type, lookup, secret, caps, protocols, label, created_at, last_used_at, expires_at) " +
-          "SELECT ?, ?, ?, ?, NULL, ?, NULL, 'imap door', ?, ?, ? " +
-          "WHERE EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0) " +
+          "SELECT ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ? " +
+          // The guard is the credential this login verified, read in the same statement: the
+          // password hash for a password login, the app password row for an app password
+          // (M6), so a revoke that lands after the verify leaves no door credential behind.
+          (app
+            ? "WHERE EXISTS (SELECT 1 FROM credentials a JOIN smtp_credentials u ON u.username = ? AND u.disabled = 0 WHERE a.id = ? AND a.type = 'app_password' AND a.principal_id = ? AND a.revoked_at IS NULL) "
+            : "WHERE EXISTS (SELECT 1 FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0) ") +
           // M2: the count guard is IN the insert, in the same batch, so concurrent logins cannot
           // leave more than the cap live.
           "AND (SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND type = ? AND revoked_at IS NULL) < ?",
-      ).bind(id, principalId, DOOR_CREDENTIAL_TYPE, await sha256Hex(value), JSON.stringify(NATIVE_SESSION_CAPS), now, now, expiresAt,
-        normalizeUsername(account.username), account.secretHash ?? "", principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS),
+      ).bind(id, principalId, DOOR_CREDENTIAL_TYPE, await sha256Hex(value), JSON.stringify(NATIVE_SESSION_CAPS), app ? appDoorLabel(app.credentialId) : "imap door", now, now, expiresAt,
+        normalizeUsername(account.username), app ? app.credentialId : (account.secretHash ?? ""), ...(app ? [principalId] : []), principalId, DOOR_CREDENTIAL_TYPE, MAX_LIVE_DOOR_CREDENTIALS),
     ]);
     // The password changed (or the account was disabled) after the verify: nothing was minted,
     // and the answer is the one a wrong password gets.
     if ((results[2]?.meta?.changes ?? 0) === 0) {
-      const stillValid = await env.DB.prepare("SELECT 1 AS ok FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0")
-        .bind(normalizeUsername(account.username), account.secretHash ?? "")
-        .first();
+      const stillValid = app
+        ? await env.DB.prepare("SELECT 1 AS ok FROM credentials a JOIN smtp_credentials u ON u.username = ? AND u.disabled = 0 WHERE a.id = ? AND a.type = 'app_password' AND a.principal_id = ? AND a.revoked_at IS NULL")
+            .bind(normalizeUsername(account.username), app.credentialId, principalId)
+            .first()
+        : await env.DB.prepare("SELECT 1 AS ok FROM smtp_credentials WHERE username = ? AND secret_hash = ? AND disabled = 0")
+            .bind(normalizeUsername(account.username), account.secretHash ?? "")
+            .first();
       if (!stillValid) return authFailed();
       // Every live credential is in use: mint nothing, revoke nothing. A refusal the door can
       // tell from a wrong password; only reached after the password verified (M1). At most one
@@ -197,7 +217,7 @@ export async function handleDoorLogin(request: Request, env: Env): Promise<Respo
   // failed guess is NOT audited: it is attacker-driven volume, and the throttle table already
   // records it. The actor is the door slot, the target is the human principal.
   try {
-    await auditStatement(env, now, { action: "door.login", targetKind: "principal", targetId: principalId, outcome: "ok" }, undefined, DOOR_ACTOR).run();
+    await auditStatement(env, now, { action: "door.login", targetKind: "principal", targetId: principalId, outcome: "ok", ...(app ? { detail: { appPassword: app.credentialId } } : {}) }, undefined, DOOR_ACTOR).run();
   } catch (err) {
     console.error("door login audit write failed", err instanceof Error ? err.message : String(err));
   }

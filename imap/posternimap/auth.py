@@ -240,7 +240,8 @@ class NativeVerifier:
     def __call__(self, username: str, password: str) -> bool:
         if not username or not password:
             return False
-        body = json.dumps({"username": username, "secret": password}).encode("utf-8")
+        # #1052: the door names its protocol; the Worker accepts an IMAP app password only with it.
+        body = json.dumps({"username": username, "secret": password, "protocol": "imap"}).encode("utf-8")
         req = urllib.request.Request(self._url, data=body, method="POST")
         req.add_header("Authorization", f"Bearer {self._token}")
         req.add_header("Content-Type", "application/json")

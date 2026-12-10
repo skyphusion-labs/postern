@@ -61,6 +61,7 @@ function referenceRequiredScope(method: string, path: string): RouteScope | null
   if (method === "POST" && path === "/api/admin/smtp-credentials") return "admin";
   if (method === "DELETE" && /^\/api\/admin\/smtp-credentials\/(.+)$/.test(path)) return "admin";
   if (method === "POST" && path.startsWith("/api/admin/revoke-tokens/") && path.length > "/api/admin/revoke-tokens/".length) return "admin";
+  if (method === "POST" && path.startsWith("/api/admin/revoke-app-passwords/") && path.length > "/api/admin/revoke-app-passwords/".length) return "admin";
   if (method === "POST" && path === "/api/admin/reindex") return "admin";
   // #507 adds POST /api/admin/reproject at `admin` scope (the projected_size backfill
   // after a PROJECTION_VERSION bump). Same deliberate-act rule as the #438 row above.
@@ -101,6 +102,9 @@ function referenceRequiredScope(method: string, path: string): RouteScope | null
   // #1008: personal API tokens, cookie door only; the handler refuses any Bearer.
   if ((method === "GET" || method === "POST" || method === "DELETE") && path === "/api/tokens") return "read";
   if ((method === "POST" || method === "DELETE") && path.startsWith("/api/tokens/") && path.length > "/api/tokens/".length) return "read";
+  // #1052: app passwords, the same cookie door.
+  if ((method === "GET" || method === "POST" || method === "DELETE") && path === "/api/app-passwords") return "read";
+  if (method === "DELETE" && path.startsWith("/api/app-passwords/") && path.length > "/api/app-passwords/".length) return "read";
   if (method === "POST" && path === "/api/door/login") return "door";
   if (method === "POST" && path === "/api/door/logout") return "read";
   if (method === "POST" && path === "/api/import") return "organize";
@@ -129,7 +133,7 @@ const CORPUS = [
   "/api/admin/smtp-credentials", "/api/admin/smtp-credentials/", "/api/admin/smtp-credentials/bob",
   "/api/admin/reindex", "/api/admin/reconcile", "/api/admin/reproject",
   "/api/admin/search-debug", "/api/admin/search-debugx", "/api/admin/search-debug/x",
-  "/api/admin/users", "/api/admin/users/", "/api/admin/users/bob", "/api/admin/users/bob/password", "/api/admin/revoke-tokens/bob", "/api/admin/revoke-tokens/", "/api/admin/revoke-tokensx",
+  "/api/admin/users", "/api/admin/users/", "/api/admin/users/bob", "/api/admin/users/bob/password", "/api/admin/revoke-tokens/bob", "/api/admin/revoke-tokens/", "/api/admin/revoke-tokensx", "/api/admin/revoke-app-passwords/bob", "/api/admin/revoke-app-passwords/", "/api/admin/revoke-app-passwordsx",
   "/api/admin/usersx", "/api/admin/users2/bob",
   "/api/admin/identities", "/api/admin/identities/", "/api/admin/identities/idn_0123", "/api/admin/identitiesx",
   "/api/admin/audit", "/api/admin/auditx",
@@ -144,6 +148,7 @@ const CORPUS = [
   "/api/identities", "/api/identities/idn_0123",
   "/api/door/login", "/api/door/logout", "/api/door", "/api/import", "/api/importx", "/api/door/loginx",
   "/api/tokens", "/api/tokens/", "/api/tokens/crd_0123", "/api/tokens/crd_0123/rotate", "/api/tokensx", "/api/tokensx/a",
+  "/api/app-passwords", "/api/app-passwords/", "/api/app-passwords/crd_0123", "/api/app-passwordsx", "/api/app-passwordsx/a",
   // Pre-gate rows: they never reach the gate, and the table says so.
   "/health", "/", "/robots.txt", "/sitemap.xml", "/webmail", "/.well-known/mta-sts.txt", "/api/smtp-auth", "/api/session",
   "/api/session/refresh", "/api/session/password", "/api/setup", "/ingest",

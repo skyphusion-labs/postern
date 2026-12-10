@@ -691,6 +691,11 @@ none touches D1 directly (#25, #26).
 | DELETE | `/api/tokens/{id}` | revoke one of the caller's own tokens; any other id is the same 404 as a missing one | #1008 |
 | DELETE | `/api/tokens` | revoke every one of the caller's own tokens. A password change does NOT revoke tokens (by design); this is the lever | #1008 |
 | POST | `/api/admin/revoke-tokens/{username}` | operator: revoke every personal token of a user and nothing else (admin scope) | #1008 |
+| POST | `/api/app-passwords` | mint an app password `{label, protocols?, password}`: cookie session + CSRF only (any Bearer is `403 E_SESSION_REQUIRED`), re-checks the password on the sign-in throttle. `label` is 1 to 64 characters, no control characters; `protocols` is a non-empty subset of `imap, smtp` (default both); at most 10 live (`409 E_LIMIT`). The `psa_` value is returned once, in `appPassword`; only its sha256 is stored. Audited (`app_password.mint`) | #1052 |
+| GET | `/api/app-passwords` | the caller's live app passwords: `id, label, protocols, createdAt, lastUsedAt` (and `max`); never the value or the hash | #1052 |
+| DELETE | `/api/app-passwords/{id}` | revoke one of the caller's own app passwords and the door credentials made from it; any other id, or a token's id, is the same 404 as a missing one. A password change does NOT revoke app passwords. An open SMTP session is not ended | #1052 |
+| DELETE | `/api/app-passwords` | revoke every one of the caller's own app passwords and their door credentials | #1052 |
+| POST | `/api/admin/revoke-app-passwords/{username}` | operator: revoke every app password of a user and the door credentials made from them, and nothing else (admin scope) | #1052 |
 | GET | `/api/session` | the COOKIE whoami. A Bearer holder cannot reach it; `GET /api/whoami` above is the token-reachable equivalent | webmail v2 (#352) |
 | POST | `/api/send` | send (body = `SendRequest`). Response `from` is the address actually used, the same one stored on the sent copy (#804) | M2 (done) / #804 |
 | POST | `/api/reply` | reply to `{messageId, mode?: "reply"\|"replyAll", quoteOriginal?, html?, text?, attachments?}`; core derives recipients, excludes/dedupes self for reply-all, fills subject/thread headers, and carries attachments. Response `from` is the address actually used (#804) | M2 / webmail v2 (#353) / #804 |
@@ -1138,7 +1143,7 @@ share the same From-enforcement.
 
 ```
 POST /api/smtp-auth          Authorization: Bearer <POSTERN_TRANSPORT_TOKEN>
-  { "username": "...", "secret": "..." }
+  { "username": "...", "secret": "...", "protocol": "imap" | "smtp" }
   200 { "ok": true,  "from": "user@your-domain" }      // good credential
   200 { "ok": false }                                   // bad credential -> daemon answers 535
   200 { "ok": false, "error": "E_AUTH_THROTTLED", "retryAfter": n }  // account locked (Worker throttle); a failure to the door
@@ -1147,6 +1152,15 @@ POST /api/smtp-auth          Authorization: Bearer <POSTERN_TRANSPORT_TOKEN>
   400 { "ok": false, "error": "E_FIELD_MISSING" }      // missing username/secret
   500 { "ok": false, "error": "E_INTERNAL_SERVER_ERROR" }  // the check itself is unavailable (#442)
 ```
+
+  **`protocol` (#1052)** is the caller's CLAIM of which door asks: the relay sends `smtp`, the
+  legacy native IMAP door sends `imap`. It matters only for an **app password**, a `secret` that
+  starts with `psa_`. Such a value is checked as an app password and nothing else: on its own
+  throttle key, against the row's `protocols`, never as a main password. With `protocol` absent
+  or any value but `imap` or `smtp`, no app password is accepted (it answers `200 {ok:false,
+  error:"E_AUTH_FAILED"}`, the same as a wrong value). A `secret` without the prefix ignores
+  `protocol` and works as before. Both doors hold the one transport token, so the Worker cannot
+  prove which door calls; the field is a claim from trusted infrastructure.
 
   The endpoint is gated by the **transport token**, never the mailbox API token (section 5): the
   relay is an infra seam, not an API client. `smtp_credentials` (migration `0004`) stores the secret

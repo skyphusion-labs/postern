@@ -9,6 +9,7 @@ Twisted (the portal IS Twisted cred plumbing).
 
 from __future__ import annotations
 
+import json
 import unittest
 from typing import Any
 
@@ -172,6 +173,8 @@ class NativeVerifierTest(unittest.TestCase):
         self.assertEqual(captured["auth"], "Bearer transport-secret")
         self.assertEqual(captured["url"], "https://postern.example/api/smtp-auth")
         self.assertIn(b'"secret": "secret"', captured["body"])
+        # #1052: the door names its protocol, so the Worker accepts an IMAP app password only here.
+        self.assertEqual(json.loads(captured["body"])["protocol"], "imap")
 
     def test_ok_false_is_bad_credential(self):
         v, _ = self._verifier((200, b'{"ok":false,"error":"E_AUTH_FAILED"}'))

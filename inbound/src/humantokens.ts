@@ -108,12 +108,12 @@ async function usernameOf(env: Env, principalId: string): Promise<string | null>
  * not a second guessing channel (T9). Returns a Response to send on refusal, or null when
  * the password is right.
  */
-async function checkPassword(
+export async function checkPassword(
   request: Request,
   env: Env,
   principalId: string,
   body: Record<string, unknown>,
-  action: "token.mint" | "token.rotate",
+  action: "token.mint" | "token.rotate" | "app_password.mint",
   actor: AuditActor,
 ): Promise<Response | null> {
   // A failed re-check is the one refusal worth a row: someone holds a session and does not

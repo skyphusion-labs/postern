@@ -49,6 +49,10 @@ func TestSubmitClient_Authenticate(t *testing.T) {
 		if sent["username"] != "alice@skyphusion.org" || sent["secret"] != "pw" {
 			t.Errorf("body = %v", sent)
 		}
+		// #1052: the relay names its protocol, so the Worker accepts an SMTP app password only here.
+		if sent["protocol"] != "smtp" {
+			t.Errorf("protocol = %q, want smtp (the Worker fails closed without it)", sent["protocol"])
+		}
 	})
 
 	t.Run("bad credential -> errAuthFailed", func(t *testing.T) {

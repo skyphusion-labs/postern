@@ -75,7 +75,7 @@
       "match": "exact",
       "scope": null,
       "auth": "smtp-credential",
-      "note": "the relay and the IMAP door send `secret`, as CONTRACT.md 9 documents (#829); precred-body-contract.test.ts pins the declared body to what the handler reads"
+      "note": "the relay and the IMAP door send `secret`, as CONTRACT.md 9 documents (#829); precred-body-contract.test.ts pins the declared body to what the handler reads. `protocol` (imap or smtp, #1052) is the caller's claim of which door asks: absent or unknown, an app password (`psa_` prefix) is refused and the main password works as before"
     },
     {
       "id": "session",
@@ -298,6 +298,17 @@
       "requireChild": true,
       "template": "/api/admin/revoke-tokens/{username}",
       "note": "#1008: revoke every personal API token of the user, and nothing else (the account stays enabled and its sessions stay). Audited (user.revoke_tokens)"
+    },
+    {
+      "id": "admin-user-revoke-app-passwords",
+      "method": "POST",
+      "path": "/api/admin/revoke-app-passwords/",
+      "match": "prefix",
+      "scope": "admin",
+      "auth": "bearer",
+      "requireChild": true,
+      "template": "/api/admin/revoke-app-passwords/{username}",
+      "note": "#1052: revoke every app password of the user and the door credentials made from them, and nothing else. Audited (user.revoke_app_passwords)"
     },
     {
       "id": "admin-user-password",
@@ -552,6 +563,44 @@
       "requireChild": true,
       "template": "/api/tokens/{id}",
       "note": "#1008: revoke one of the caller's own tokens. Audited (token.revoke)"
+    },
+    {
+      "id": "app-passwords-list",
+      "method": "GET",
+      "path": "/api/app-passwords",
+      "match": "exact",
+      "scope": "read",
+      "auth": "session-cookie",
+      "note": "#1052: the caller's live app passwords: id, label, protocols, createdAt, lastUsedAt. Never the value or the hash"
+    },
+    {
+      "id": "app-passwords-mint",
+      "method": "POST",
+      "path": "/api/app-passwords",
+      "match": "exact",
+      "scope": "read",
+      "auth": "session-cookie",
+      "note": "#1052: mint an app password (value returned once, in `appPassword`). Re-checks the password on the sign-in throttle; protocols a non-empty subset of imap, smtp (default both); at most 10 live. Audited (app_password.mint)"
+    },
+    {
+      "id": "app-passwords-revoke-all",
+      "method": "DELETE",
+      "path": "/api/app-passwords",
+      "match": "exact",
+      "scope": "read",
+      "auth": "session-cookie",
+      "note": "#1052: revoke every one of the caller's own app passwords and the door credentials made from them. Audited (app_password.revoke_all)"
+    },
+    {
+      "id": "app-passwords-revoke",
+      "method": "DELETE",
+      "path": "/api/app-passwords/",
+      "match": "prefix",
+      "scope": "read",
+      "auth": "session-cookie",
+      "requireChild": true,
+      "template": "/api/app-passwords/{id}",
+      "note": "#1052: revoke one of the caller's own app passwords and the door credentials made from it. Another principal's id, or the id of a token, is the same 404 as a missing one. Audited (app_password.revoke)"
     },
     {
       "id": "self-audit",
