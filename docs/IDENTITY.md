@@ -14,8 +14,12 @@ detail of each phase. Shipped:
   and the operator routes `GET /api/admin/principals` and `/api/admin/principals/{id}`
   (#941). Both first shipped in v1.15.0.
 
-Not built: the rest of M3a (app passwords, D-ID-4, and human API tokens, D-ID-3; parked)
-and M3b (`credentials` becomes the authority for the existing types; gated on a parity
+- **D-ID-3, human API tokens**: built (#1008). A signed-in person mints `pst_` tokens
+  (see [ONE-PASSWORD.md](ONE-PASSWORD.md)).
+- **D-ID-4, app passwords**: built (#1052). A signed-in person mints `psa_` app passwords for
+  IMAP and SMTP clients (see [ONE-PASSWORD.md](ONE-PASSWORD.md)).
+
+Not built: M3b (`credentials` becomes the authority for the existing types; gated on a parity
 `pass` with that kind measured). Where this
 file and a shipped contract (AUTH-CONTRACT.md, CONTRACT.md,
 `docs/design/webmail-v2-contracts.md` 1.10, DELEGATION.md) disagree, the shipped contract
@@ -159,14 +163,15 @@ CREATE TABLE IF NOT EXISTS principal_addresses (
 |---|---|---|
 | Webmail | `password` (then a session), `passkey` (then a session, #792), `api_token` (BYO-token mode, unchanged) | A session row gains `principal_id`. `webmail_sessions.identity` and `username` stay for old rows. |
 | API / MCP | `api_token` | Human or agent. A human's token is bound to that human and capped at the human ceiling (decision D-ID-3). |
-| IMAP door | `app_password` (recommended), `password` (upgrade-safe), `api_token` (`token` mode, unchanged), directory login (`ldap` / `system`, unchanged) | The door keeps calling `/api/smtp-auth`; that route checks `password` and `app_password` credentials whose `protocols` allow `imap`. |
-| SMTP submission | `app_password` (recommended), `password` (upgrade-safe), directory login | Same route, `protocols` must allow `smtp`. |
+| IMAP door | `app_password` (recommended, built #1052), `password` (upgrade-safe), `api_token` (`token` mode, unchanged), directory login (`ldap` / `system`, unchanged) | In native mode with the door slot, the door calls `POST /api/door/login`. An app password is checked there for `imap`. The older native setup calls `/api/smtp-auth` with `protocol: "imap"`. |
+| SMTP submission | `app_password` (recommended, built #1052), `password` (upgrade-safe), directory login | The relay calls `/api/smtp-auth` with `protocol: "smtp"`. The row's `protocols` must allow `smtp`. |
 | Operator / doors | static slots (unchanged), later `api_token` credentials of `service` principals | Section 5.3. |
 
-**App passwords** are generated (24 random bytes, shown once), stored as sha256 (they are
-high-entropy, so a slow hash adds nothing), limited by `protocols`, and never accepted by
+**App passwords** are generated (24 random bytes, shown once, prefix `psa_`), stored as sha256
+(they are high-entropy, so a slow hash adds nothing), limited by `protocols`, and never accepted by
 webmail. The main password keeps working on IMAP and SMTP so no client breaks on upgrade;
-an operator or user can later turn that off per principal (decision D-ID-4).
+an operator or user can later turn that off per principal (decision D-ID-4; the switch is not
+built). Limits of the built version are in [ONE-PASSWORD.md](ONE-PASSWORD.md).
 
 ## 5. Resolution
 

@@ -13,6 +13,8 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+**App passwords for IMAP and SMTP clients (#1052, D-ID-4).** A signed-in person mints `psa_` app passwords in webmail Settings, one for each mail client, limited to IMAP, SMTP or both. An app password signs in at the two mail doors only; it is not a webmail password and not a Bearer. Routes: `POST`, `GET` and `DELETE /api/app-passwords[/{id}]` (cookie and CSRF only; mint re-checks the password) and the operator lever `POST /api/admin/revoke-app-passwords/{username}`. `POST /api/smtp-auth` takes a new `protocol` field (`imap` or `smtp`); absent or unknown, no app password is accepted. App password attempts have their own throttle key. At most 10 live per person. Limits, stated in `docs/ONE-PASSWORD.md`: an app password stays live after a password change or an operator reset; a revoke stops the next SMTP AUTH, not an open session; an IMAP-only app password still gives the door a full-cap door credential; `protocol` is a claim, not proof; a main password that starts with `psa_` cannot sign in at the doors.
+
 ## v1.24.0
 
 MINOR (2026-12-04). The search debug route expires on its own (#1038), a full account refuses a door login instead of churning credentials (#1037), deploy log hygiene and fixed error text in the deploy preflights (#1042), and four pinned behaviours (#1035).

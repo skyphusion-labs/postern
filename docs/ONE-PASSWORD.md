@@ -1,25 +1,81 @@
-# One password for webmail and IMAP, and personal API tokens (#1008)
+# One password for webmail and IMAP, personal API tokens (#1008) and app passwords (#1052)
 
 A person has ONE password. It signs in to webmail and to the IMAP door. A signed-in person can
-also mint personal API tokens for scripts and agents. This page is the operator and user guide.
+also mint personal API tokens for scripts and agents, and app passwords for mail clients. This page is the operator and user guide.
 The contract tables live in [AUTH-CONTRACT.md](AUTH-CONTRACT.md) (the door slot and the door
 credential) and [CONTRACT.md](CONTRACT.md) (the token routes); this page says how to run it.
 
-## The three credentials a person holds
+## The four credentials a person holds
 
 | credential | prefix | made by | lives | can do |
 |---|---|---|---|---|
 | webmail session | cookie | sign in | 30 min idle and 12 h absolute by default (both are settings) | everything webmail does; the only credential that can manage tokens or change the password |
 | door credential | `psd_` | the IMAP door, at login | 30 min idle, 24 h absolute | read, send, delete, organize on the person's OWN mailbox and the role queues the person belongs to |
 | personal API token | `pst_` | the person, through the API | 90 days by default, 365 at most | the caps chosen at mint, from read, send, delete, organize; default read and send |
+| app password | `psa_` | the person, in webmail Settings | until revoked | sign in at the IMAP door and the SMTP door, for the protocols chosen at mint; nothing else |
 
-There is no webmail page for tokens yet. Tokens are managed through the API (`/api/tokens`: list,
+There is no webmail page for tokens yet (app passwords have one, below). Tokens are managed through the API (`/api/tokens`: list,
 mint, rotate, revoke, revoke all), which needs the webmail session cookie and its CSRF token.
 
 None of them can reach `imap` or `admin` routes, ever, and none can read another person's mail
 (a person's own mailbox and the role queues they belong to are the only mail they reach).
 A personal token honours the human-only thread marks (#853) the way an agent does; the cookie and
 the door credential do not (a person reads their own mail).
+
+## App passwords for mail clients (#1052)
+
+Give each phone or mail program its own app password, so none of them holds your main password.
+Lose a phone: revoke its app password. The other clients keep working.
+
+**Mint one.** Sign in to webmail, open Settings, App passwords. Give it a label (1 to 64
+characters, no control characters), choose IMAP, SMTP or both (both by default), and type your
+main password again. The value (`psa_` and 32 characters) is shown ONCE. Only its sha256 is
+stored. Put it in the mail client as the password. The username is your usual one. You can
+hold 10 live app passwords.
+
+**What an app password can do.** Sign in at the IMAP door and the SMTP door, and only for the
+protocols named on it. It cannot sign in to webmail, it is not a Bearer token for the API, and it
+cannot mint or change anything. The API routes for it (`/api/app-passwords`) need the webmail
+session cookie and its CSRF token; a token is refused there.
+
+**Throttle.** App password attempts have their own throttle key, separate from the main password.
+A lock from wrong main-password guesses does not stop your clients. A wrong app password does not
+lock your main password. A good app password never clears the main-password failure count.
+
+**Revoke.** Settings, App passwords, Remove (one) or Remove all; or the API
+(`DELETE /api/app-passwords/{id}`, `DELETE /api/app-passwords`). The operator lever is
+`POST /api/admin/revoke-app-passwords/{username}`. A revoke also ends the IMAP door credentials
+made from that app password. Every mint and revoke is audited.
+
+**The main password still works** on IMAP and SMTP. Nothing turns it off yet.
+
+### Limits of app passwords (read these)
+
+- **An IMAP-only app password still gives the door a full-cap door credential.** The door
+  credential made from an app password has the same caps as any door credential: read, send,
+  delete, organize (`NATIVE_SESSION_CAPS`, `inbound/src/doorlogin.ts`). The `protocols` field
+  limits WHICH DOORS accept the value, not what the door credential can do. The client never
+  holds the door credential; the IMAP door holds it. Treat the app password as a key to your
+  mailbox through IMAP, send included, if the door host were taken.
+- **An app password stays live after a password change or an operator reset.** It is not tied to
+  the password value. It also survives a disable and enable of the account (a disabled account
+  is refused while disabled). If a change was a response to a leak, revoke the app passwords
+  by hand ("Remove all", or `POST /api/admin/revoke-app-passwords/{username}`).
+- **A revoke stops the NEXT SMTP AUTH, not an open SMTP session.** A client that already signed
+  in to the relay keeps sending until that connection ends. Open IMAP connections end at the
+  next door credential check (see "How fast an open IMAP connection ends" below).
+- **`protocol` is a claim, not a proof.** The relay and the IMAP door both hold the transport
+  token. The Worker cannot tell which one calls `/api/smtp-auth`, so the `protocol` field there
+  (`imap` or `smtp`) is a claim from trusted infrastructure. A holder of the transport token
+  can claim either. The field is for honest doors; it is not a defense against a stolen
+  transport token. The Worker fails closed: with `protocol` absent or unknown, no app
+  password is accepted. At `/api/door/login` the protocol is always `imap`.
+- **A main password that starts with `psa_` cannot sign in at the doors.** The prefix alone
+  routes the value to the app password check (`isAppPasswordValue`, `inbound/src/apppasswords.ts`;
+  used at `inbound/src/api.ts` for `/api/smtp-auth` and `inbound/src/doorlogin.ts` for
+  `/api/door/login`). It is never tried as a main password, and it counts against the app password
+  throttle key. Webmail sign-in is not affected. Choose a main password that does not start with `psa_`.
+  No check blocks you from setting one.
 
 ## Run the IMAP door in native mode with the door slot (recommended)
 
@@ -81,7 +137,7 @@ To roll back, restore the four secrets and unset the slot.
 
 ## Limits
 
-- 10 live personal tokens per person. 20 live door credentials per person, **across all
+- 10 live personal tokens per person. 10 live app passwords per person. 20 live door credentials per person, **across all
   devices** (#1037). At 20, a new login evicts only a credential idle for more than 5 minutes.
   When all 20 are in use the login is refused (`NO [LIMIT]` on IMAP, `E_DOOR_LIMIT` at the
   Worker) and no open connection is touched. To free slots, close a client; if the connections are
@@ -124,3 +180,9 @@ To roll back, restore the four secrets and unset the slot.
 | From change | ended | ended; BYE | reads the NEW mailbox on its next request |
 | connection closes | n/a | credential revoked (best effort) | n/a |
 | 30 min idle or 24 h | per the session settings | credential expires; sign in again | n/a |
+
+App passwords are not in this table's columns. In short: a revoke of an app password (one or
+all, by the person or the operator) ends its door credentials like a door credential revoke, and
+stops its next SMTP AUTH. A password change, an operator reset and a From change do NOT revoke
+app passwords (a disabled or deleted account is refused at sign-in, because the check reads the live
+account).

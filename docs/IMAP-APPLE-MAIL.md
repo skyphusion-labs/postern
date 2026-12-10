@@ -3,6 +3,23 @@
 The Apple Mail IMAP door contract: dual-token delete, attachment serving, Trash
 behavior.
 
+## Sign in with an app password (#1052)
+
+Do not type your main password into Apple Mail. Make an app password for it.
+
+1. Sign in to webmail. Open Settings, App passwords.
+2. Give it a label (for example "Apple Mail on my Mac"). Leave IMAP and SMTP both on. Type your
+   main password to confirm. Choose Make app password.
+3. Copy the value that starts with `psa_`. It is shown once.
+4. In Apple Mail, add the account. Use your usual username. For the password, paste the app
+   password, for the incoming (IMAP) server and for the outgoing (SMTP) server.
+5. If you lose the Mac, remove that app password in Settings. Your other clients keep working.
+
+The main password still works on IMAP and SMTP. An app password stays live after you change your
+main password; remove it by hand if you changed the password because of a leak. A revoke stops the
+next SMTP sign-in, not an SMTP connection that is already open. Full limits:
+[ONE-PASSWORD.md](ONE-PASSWORD.md).
+
 ## Draft autosave
 
 Apple Mail issues `APPEND Drafts` repeatedly while a message is being composed.
