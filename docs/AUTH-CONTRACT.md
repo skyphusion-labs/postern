@@ -224,12 +224,13 @@ LDAP path carries NO secret of its own (no bind password; the leaf pin is a
 non-secret public value). The Python proxy additionally has
 `POSTERN_API_TIMEOUT` for the store API.
 
-## 5d. The canonical username (one throttle key on every door)
+## 5d. The canonical username in throttle keys
 
-Every door that throttles logins keys its per-account counter on the **canonical
-username**, so two spellings that reach the same account share one budget. The canonical
-form is exactly what the Worker's credential lookup applies (`normalizeUsername` in
-`inbound/src/smtpcreds.ts`):
+Each account-based counter uses the **canonical username**. In native mode the IMAP
+door, SMTP relay, and Worker keep separate counters for main and app passwords. They
+classify attempts that start with `psa_` as app passwords. Two spellings of a username
+share one budget for the same credential type. The native form is what the Worker's
+credential lookup applies (`normalizeUsername` in `inbound/src/smtpcreds.ts`):
 
 1. **Trim** leading and trailing characters in the ECMAScript `WhiteSpace` and
    `LineTerminator` sets, as `String.prototype.trim` does: U+0009, U+000A, U+000B, U+000C,
@@ -460,8 +461,8 @@ operator opt-in). Sessions carry the caps `read`/`send`/`delete`, never admin; a
 Bearer token always wins over a cookie on the same request; state-changing
 session requests are CSRF-gated. `/api/smtp-auth` is throttled at the Worker too,
 keyed on the canonical username only (section 5d; no client-IP layer, because its
-caller is a door), sharing the account counter with the session mint: one credential,
-one budget, whichever door is guessed at. A throttled check answers
+caller is a door). Main password attempts share the session mint's account counter.
+App password attempts use their own account counter. A throttled check answers
 `200 {ok: false, error: "E_AUTH_THROTTLED", retryAfter}`, which a door treats as an
 auth failure. Every throttled path reserves the attempt atomically before the verify,
 so concurrent attempts are each counted. Since #409 the mint carries the same

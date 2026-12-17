@@ -114,7 +114,17 @@ func (s *submissionSession) authenticate(username, password string) error {
 	// attempt returns the SAME generic auth failure as a wrong password, so it
 	// never reveals whether the account exists -- and we do NOT touch the backend,
 	// so a guess against a locked account costs the attacker nothing useful.
-	account := canonicalThrottleKey(s.cfg.Submission.Backend, username)
+	backend := s.cfg.Submission.Backend
+	account := canonicalThrottleKey(backend, username)
+	if backend == "" || backend == "native" {
+		// Match the Worker's credential classes. Prefix both keys so a
+		// presented username cannot overlap the other class's key.
+		if strings.HasPrefix(password, "psa_") {
+			account = "p:" + account
+		} else {
+			account = "a:" + account
+		}
+	}
 	if !s.throttle.allow(account) {
 		if submissionDebug {
 			log.Printf("submission auth THROTTLED user_len=%d (too many recent failures)", len(username))
