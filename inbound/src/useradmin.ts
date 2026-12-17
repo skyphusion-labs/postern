@@ -8,11 +8,13 @@
 // webmail sessions BEFORE the answer is sent (contract 1.10.3).
 
 import {
+  APP_PASSWORD_PREFIX,
   createUser,
   displayNameProblem,
   generateSecret,
   getUser,
   hashSecret,
+  isAppPasswordValue,
   listUsers,
   lookup,
   normalizeUsername,
@@ -360,6 +362,9 @@ export async function handleCredentialUpsert(request: Request, env: Env): Promis
     let chosen = password ?? secret ?? "";
     if (chosen && chosen.length < 12) {
       throw new AdminError(400, "E_VALIDATION_ERROR", "secret must be at least 12 characters", "password");
+    }
+    if (isAppPasswordValue(chosen)) {
+      throw new AdminError(400, "E_PASSWORD_POLICY", `password must not start with ${APP_PASSWORD_PREFIX}`, "password");
     }
     if (!chosen) chosen = generateSecret();
     await upsert(env, username, fromAddr, await hashSecret(chosen, env), now(), namedFrom !== undefined, teardown());

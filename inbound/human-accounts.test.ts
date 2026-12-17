@@ -168,6 +168,7 @@ describe("#790 admin user management (both token)", () => {
       [{ username: "alice@other.example" }, 400, "E_INVALID_USERNAME"],
       [{ username: "a@b@skyphusion.org" }, 400, "E_INVALID_USERNAME"],
       [{ username: USER, password: "short" }, 400, "E_PASSWORD_POLICY"],
+      [{ username: USER, password: "psa_example-main-password" }, 400, "E_PASSWORD_POLICY"],
       [{ username: USER, password: USER.toUpperCase() }, 400, "E_PASSWORD_POLICY"],
       [{ username: USER, password: "y".repeat(257) }, 400, "E_PASSWORD_POLICY"],
       [{ username: USER, from: "alice@evil.example" }, 400, "E_SENDER_NOT_ALLOWED"],
@@ -320,6 +321,16 @@ describe("#790 admin user management (both token)", () => {
 // --- the legacy upsert --------------------------------------------------------
 
 describe("#790 POST /api/admin/smtp-credentials (back-compat upsert)", () => {
+  it.each(["password", "secret"])("reserves the app password prefix on legacy %s writes", async (field) => {
+    const { env, raw } = realEnv();
+    const res = await call(env, "POST", "/api/admin/smtp-credentials", {
+      token: ADMIN, body: { username: USER, [field]: "psa_example-main-password" },
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "E_PASSWORD_POLICY", field: "password" });
+    expect(row(raw)).toBeUndefined();
+  });
+
   it("honors the `password` field the route contract declares", async () => {
     const { env } = realEnv();
     const res = await call(env, "POST", "/api/admin/smtp-credentials", { token: ADMIN, body: { username: USER, password: PASSWORD } });

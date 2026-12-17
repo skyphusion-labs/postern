@@ -31,7 +31,7 @@ import {
   type SendCaller,
 } from "./mailbox";
 import { serveWebmail } from "./webmail";
-import { authenticate } from "./smtpcreds";
+import { authenticate, isAppPasswordValue } from "./smtpcreds";
 import { handleCredentialDelete, handleCredentialUpsert, handleUserAdmin } from "./useradmin";
 import { handleSetup } from "./setup";
 import { accountKeys, clearFailures, gateAttempt, recordFailure, releaseAttempt } from "./auththrottle";
@@ -66,7 +66,7 @@ import { handleSelfService } from "./selfservice";
 import { ROUTE_SCOPES, requiredScope, scopeSatisfies, type RouteScope } from "./routes";
 import { resolveHumanBearer } from "./humancred";
 import { handleTokens } from "./humantokens";
-import { handleAppPasswords, isAppPasswordValue, smtpAuthAppPassword } from "./apppasswords";
+import { handleAppPasswords, smtpAuthAppPassword } from "./apppasswords";
 import { handleDoorLogin, handleDoorLogout } from "./doorlogin";
 import {
   handleSession,
