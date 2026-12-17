@@ -74,7 +74,8 @@ made from that app password. Every mint and revoke is audited.
   can claim either. The field is for honest doors; it is not a defense against a stolen
   transport token. The Worker fails closed: with `protocol` absent or unknown, no app
   password is accepted. At `/api/door/login` the protocol is always `imap`.
-- **The Worker locks the app password account key after repeated failures.** The operator can
+- **Anyone can lock the app password key.** Five wrong `psa_` values for a username lock that
+  username's app password key at the Worker under the default settings. The operator can
   clear both Worker account locks with `POST /api/admin/users/{username}/password`. Client
   address limits and the door's in-memory limits still apply.
 - **A main password that starts with `psa_` cannot sign in at the doors (#1060).** The prefix alone
