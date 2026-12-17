@@ -25,7 +25,8 @@ import {
   usernameProblem,
 } from "./smtpcreds";
 import { revokeTokensOf } from "./humantokens";
-import { revokeAllStatements } from "./apppasswords";
+import { appAttemptKeys, revokeAllStatements } from "./apppasswords";
+import { accountKeys } from "./auththrottle";
 import { auditStatement, OPERATOR_ACTOR } from "./adminkit";
 import { allowedFromDomain } from "./fromdomain";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
@@ -282,11 +283,9 @@ async function resetPassword(request: Request, env: Env, username: string): Prom
   const before = await lookup(env, username);
   if (!before) throw notFound();
   const password = chosen ?? generateSecret();
-  const end = teardown();
+  const end = teardown({ accountLockoutKeys: [accountKeys(username).account, appAttemptKeys(username).account] });
   if (!(await setPassword(env, username, await hashSecret(password, env), now(), undefined, end))) throw notFound();
   const sessionsEnded = end.ended;
-  // "I am locked out" has an operator fix: clear the ACCOUNT lockout only, never an IP row.
-  await env.DB.prepare("DELETE FROM webmail_auth_failures WHERE scope_key = ?").bind("a:" + username).run();
   const out: Record<string, unknown> = { ok: true, user: await getUser(env, username), sessionsEnded };
   if (chosen === undefined) out.password = password;
   return json(out);

@@ -406,6 +406,8 @@ export interface Teardown {
   /** End this one session too, as its own statement in the same batch (the caller's own old
    *  session, on a password change). Not counted in `ended`. */
   alsoEndId?: string;
+  /** Clear the main and app password account locks on an operator reset. */
+  accountLockoutKeys?: readonly [string, string];
   /** Filled from the batch result: browser sessions ended, door credentials not counted. */
   ended: number;
 }
@@ -415,7 +417,7 @@ export function teardown(opts: Omit<Teardown, "ended"> = {}): Teardown {
 }
 
 /**
- * The two teardown statements, sessions then door credentials. A pre-0015 session row has no
+ * The teardown starts with sessions, then door credentials. A pre-0015 session row has no
  * username and is matched by the account's stored From, read in SQL. Door rows are matched
  * through the password credential row, in any state. (The teardown runs before the mirror
  * revokes that row, so this is not load-bearing for a delete; it keeps the match independent of
@@ -447,6 +449,10 @@ function teardownStatements(env: Env, username: string, t: Teardown): D1Prepared
     ...(t.alsoEndId === undefined
       ? []
       : [env.DB.prepare("DELETE FROM webmail_sessions WHERE id_hash = ?" + guard).bind(t.alsoEndId, ...args)]),
+    ...(t.accountLockoutKeys === undefined
+      ? []
+      : [env.DB.prepare("DELETE FROM webmail_auth_failures WHERE scope_key IN (?, ?)" + guard)
+          .bind(...t.accountLockoutKeys, ...args)]),
   ];
 }
 
