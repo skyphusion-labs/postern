@@ -182,6 +182,7 @@ jobs:
       # import on 3.14). The greeting check is the stronger bind-and-answer proof with stub env,
       # no credentials, no network to a real store.
       - name: Artifact smoke
+        id: smoke
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -189,6 +190,10 @@ jobs:
           image="postern-imap-smoke:${ARCH}"
           echo "smoke[${ARCH}]: image=${image}"
           test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$ARCH"
+          # The image config digest of the artifact under test; the push step must match it (ERNST S2).
+          smoked=$(docker image inspect -f '{{.Id}}' "$image")
+          [[ "$smoked" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "smoke[${ARCH}]: no config digest for ${image}: ${smoked}" >&2; exit 1; }
+          echo "config=${smoked}" >> "$GITHUB_OUTPUT"
 
           echo "smoke[${ARCH}]: import posternimap.server"
           docker run --rm "$image" python -c "import posternimap.server"
@@ -251,20 +256,27 @@ jobs:
         env:
           PUSHED: ${{ steps.push.outputs.digest }}
           ARCH: ${{ matrix.arch }}
+          SMOKED_CONFIG: ${{ steps.smoke.outputs.config }}
         run: |
           set -euo pipefail
           [[ "$PUSHED" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad pushed digest: ${PUSHED}" >&2; exit 1; }
           docker buildx imagetools inspect --raw "${IMAGE}@${PUSHED}" > leg.json
-          n=$(jq --arg a "$ARCH" '[.manifests[] | select(.platform.os=="linux" and .platform.architecture==$a and (.annotations == null))] | length' leg.json)
+          # Platform objects are compared WHOLE (no variant, os.version, os.features), as strictly as
+          # fleet-chezmoi ghcr-inspect.py (ERNST S3).
+          n=$(jq --arg a "$ARCH" '[.manifests[] | select(.platform == {"architecture":$a,"os":"linux"} and .annotations == null)] | length' leg.json)
           [ "$n" = "1" ] || { echo "expected one plain linux/${ARCH} image in ${PUSHED}, saw ${n}" >&2; cat leg.json >&2; exit 1; }
-          image=$(jq -r --arg a "$ARCH" '.manifests[] | select(.platform.os=="linux" and .platform.architecture==$a and (.annotations == null)) | .digest' leg.json)
+          [ "$(jq '.manifests | length' leg.json)" = "2" ] || { echo "expected exactly an image and its attestation in ${PUSHED}" >&2; cat leg.json >&2; exit 1; }
+          image=$(jq -r --arg a "$ARCH" '.manifests[] | select(.platform == {"architecture":$a,"os":"linux"} and .annotations == null) | .digest' leg.json)
           [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad image digest: ${image}" >&2; exit 1; }
-          att=$(jq --arg i "$image" '[.manifests[] | select(.platform.os=="unknown" and .annotations["vnd.docker.reference.type"]=="attestation-manifest" and .annotations["vnd.docker.reference.digest"]==$i)] | length' leg.json)
+          att=$(jq --arg i "$image" '[.manifests[] | select(.platform == {"architecture":"unknown","os":"unknown"} and .annotations == {"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":$i})] | length' leg.json)
           [ "$att" = "1" ] || { echo "expected one attestation manifest for ${image}, saw ${att}" >&2; exit 1; }
+          # The pushed image must be the artifact the smoke ran: same image config digest (ERNST S2).
+          pushed_config=$(docker buildx imagetools inspect --raw "${IMAGE}@${image}" | jq -r '.config.digest')
+          [ "$pushed_config" = "$SMOKED_CONFIG" ] || { echo "the pushed image config ${pushed_config} is not the smoked image config ${SMOKED_CONFIG}; refusing to publish an untested build" >&2; exit 1; }
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           mkdir -p digests
           printf '{"arch":"%s","pushed":"%s","image":"%s"}\n' "$ARCH" "$PUSHED" "$image" > "digests/${ARCH}.json"
-          echo "linux/${ARCH}: pushed ${PUSHED}, image manifest ${image}"
+          echo "linux/${ARCH}: pushed ${PUSHED}, image manifest ${image}, config ${pushed_config} (== smoked)"
 
       # #1012: provenance for this platform's IMAGE manifest, so a consumer that pins by digest can
       # check the digest was built by this workflow from a given commit:
@@ -294,9 +306,11 @@ jobs:
     needs: build
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # attestations: read is for `gh attestation verify` below; no id-token, no write to attestations.
     permissions:
       contents: read
       packages: write
+      attestations: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -329,9 +343,9 @@ jobs:
       - name: Create the index, prove its shape, then add the remaining tags
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ls digests
           [ "$(find digests -type f | wc -l | tr -d " ")" = "2" ] || { echo "expected exactly two digest files" >&2; exit 1; }
           amd_pushed=$(jq -r 'select(.arch=="amd64") | .pushed' digests/amd64.json)
           arm_pushed=$(jq -r 'select(.arch=="arm64") | .pushed' digests/arm64.json)
@@ -341,28 +355,44 @@ jobs:
             [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad digest in artifact: ${d}" >&2; exit 1; }
           done
 
-          # Create under the FIRST tag only (the immutable sha tag), prove the shape, and only
-          # then add the other tags (latest, vX.Y.Z) from the verified index digest.
-          first=$(head -n1 <<< "$TAGS")
-          rest=$(tail -n +2 <<< "$TAGS")
-          docker buildx imagetools create -t "$first" "${IMAGE}@${amd_pushed}" "${IMAGE}@${arm_pushed}"
-          docker buildx imagetools inspect --raw "$first" > index.json
-          index=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' | jq -r .digest)
-          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad index digest: ${index}" >&2; exit 1; }
+          # The digest files are only candidates (any job can upload an artifact). Tie each image to THIS
+          # run: its provenance must verify for this workflow, ref and commit (ERNST S1). Nothing is
+          # created or tagged before both pass.
+          for d in "$amd_image" "$arm_image"; do
+            gh attestation verify "oci://${IMAGE}@${d}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/imap-image.yml" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners > /dev/null
+            echo "provenance ok: ${d}"
+          done
+
+          # The index is created under an EXPLICIT immutable sha tag, never a tag picked from the
+          # metadata-action list (it orders by priority, so line 1 is the release tag or latest; ERNST B1).
+          shatag="${IMAGE}:${GITHUB_SHA:0:7}"
+          grep -qxF "$shatag" <<< "$TAGS" || { echo "the sha tag ${shatag} is not in the derived tags" >&2; exit 1; }
+          docker buildx imagetools create -t "$shatag" "${IMAGE}@${amd_pushed}" "${IMAGE}@${arm_pushed}"
+
+          # Read the index ONCE, as raw bytes. Digest and checked JSON come from the same bytes; every
+          # other tag is applied from the digest, never from a tag name that could have moved.
+          docker buildx imagetools inspect --raw "$shatag" > index.json
+          index="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          docker buildx imagetools inspect --raw "${IMAGE}@${index}" | cmp - index.json || { echo "the bytes at ${index} are not the bytes read from ${shatag}" >&2; exit 1; }
           jq . index.json
 
-          # The contract fleet-chezmoi ghcr-inspect.py enforces (fc#2941): exactly the amd64 and
-          # arm64 image manifests built above, one attestation manifest per image referencing
-          # it, no other entry, no other key.
+          # The contract fleet-chezmoi ghcr-inspect.py enforces (fc#2941): exactly the amd64 and arm64
+          # image manifests built above (platform objects compared whole), one attestation manifest per
+          # image referencing it, no other entry, no other key.
           jq -e --arg ai "$amd_image" --arg ri "$arm_image" '
             (keys - ["schemaVersion","mediaType","manifests"] | length == 0)
             and (.manifests | length == 4)
             and ([.manifests[] | keys - ["mediaType","digest","size","platform","annotations"] | length] | all(. == 0))
-            and ([.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64" and .annotations == null and .digest == $ai)] | length == 1)
-            and ([.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64" and .annotations == null and .digest == $ri)] | length == 1)
-            and ([.manifests[] | select(.platform.os=="unknown" and .platform.architecture=="unknown"
+            and ([.manifests[] | select(.platform == {"architecture":"amd64","os":"linux"} and .annotations == null and .digest == $ai)] | length == 1)
+            and ([.manifests[] | select(.platform == {"architecture":"arm64","os":"linux"} and .annotations == null and .digest == $ri)] | length == 1)
+            and ([.manifests[] | select(.platform == {"architecture":"unknown","os":"unknown"}
+                  and (.annotations | keys) == ["vnd.docker.reference.digest","vnd.docker.reference.type"]
                   and .annotations["vnd.docker.reference.type"]=="attestation-manifest"
-                  and (.annotations | keys | length) == 2
                   and (.annotations["vnd.docker.reference.digest"] == $ai or .annotations["vnd.docker.reference.digest"] == $ri))] | length == 2)
             and ([.manifests[] | select(.annotations != null) | .annotations["vnd.docker.reference.digest"]] | unique | length == 2)
           ' index.json > /dev/null || { echo "the index does not have the shape ghcr-inspect.py accepts; refusing to tag it" >&2; exit 1; }
@@ -370,8 +400,17 @@ jobs:
 
           while IFS= read -r t; do
             [ -n "$t" ] || continue
+            [ "$t" = "$shatag" ] && continue
             docker buildx imagetools create -t "$t" "${IMAGE}@${index}"
-          done <<< "$rest"
+          done <<< "$TAGS"
+
+          # Every tag must now resolve to the checked index.
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            got="sha256:$(docker buildx imagetools inspect --raw "$t" | sha256sum | cut -d' ' -f1)"
+            [ "$got" = "$index" ] || { echo "tag ${t} resolves to ${got}, not the checked index ${index}" >&2; exit 1; }
+            echo "tag ok: ${t} -> ${index}"
+          done <<< "$TAGS"
           {
             echo "### postern-imap index"
             echo "- index: \`${index}\`"
