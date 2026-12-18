@@ -13,6 +13,20 @@ mismatched MCP tag fails before it publishes.
 
 ## Unreleased
 
+## v1.25.1
+
+PATCH (2026-12-18). Login throttling and password policy fixes for app passwords (#1058, #1059, #1060, #1071), and a Vite audit fix in the test toolchain.
+
+**Separate lock counters at the mail doors (#1058).** In native mode the IMAP door and the SMTP relay now keep separate account lock counters for the main password and for app passwords (`psa_`), as the Worker already did. Wrong main passwords no longer lock out mail clients that use an app password, and wrong app passwords no longer lock the main password at a door. The optional door-wide cooldown still counts both. The relay's send idempotency key is unchanged (#1070). PR #1069.
+
+**An operator password reset clears both account locks (#1059).** `POST /api/admin/users/{username}/password` now clears the main password lock and the app password lock, in the same D1 batch as the reset. Client address limits and global limits keep their state. PR #1068.
+
+**The `psa_` prefix is reserved for app passwords (#1060).** Postern refuses a new main password that starts with `psa_` on every route that sets one, and a generated password never starts with it. The doors send any `psa_` value to the app password check, so a main password with that prefix could not sign in there. If an older main password starts with `psa_`, change it in webmail or ask the operator to reset it. PR #1067.
+
+**The legacy credential route uses the shared password policy (#1071).** `POST /api/admin/smtp-credentials` now applies the same password rules as every other route, so it also refuses a password equal to the username and one longer than 256 characters. A too-short value still answers `400 E_VALIDATION_ERROR`; every other policy failure answers `400 E_PASSWORD_POLICY`. PR #1073.
+
+**Test toolchain: Vite 8.3.7 (GHSA-p4f5-76q4-ffq7).** The inbound and MCP Vite overrides move from 8.3.5 to 8.3.7, which restores the dependency audit gate. Vite is a development dependency only; the deployed Worker does not include it. PR #1066. Dependency bumps: `@types/node` (#1063, #1064) and `@playwright/test` 1.66.0 (#1065).
+
 ## v1.25.0
 
 MINOR (2026-12-10). App passwords for IMAP and SMTP clients (#1052), IMAP door keepalive behind the PROXY wrapper (#1044), and a relay dependency and toolchain raise past GO-2026-7052 (#1055).
