@@ -185,6 +185,8 @@ run_case "package.json ahead of the newest mcp tag fails on main" \
   1 "mcp/package.json version is 3.4.6, ahead of newest postern-mcp-v* tag postern-mcp-v3.4.5" mcp refs/heads/main main "$main_sha"
 run_case "package.json ahead of the newest mcp tag passes on a pull request" \
   0 "is ahead of newest tag postern-mcp-v3.4.5" mcp refs/heads/main main "$main_sha" pull_request
+run_case "package.json ahead of the newest mcp tag passes on a merge group (merge queue)" \
+  0 "is ahead of newest tag postern-mcp-v3.4.5" mcp refs/heads/main main "$main_sha" merge_group
 write_mcp 3.4.5
 
 printf 'not-json\n' > mcp/package.json

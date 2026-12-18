@@ -50,7 +50,8 @@
 #     mcp/package.json is not behind the newest postern-mcp-v* tag
 #     (version sort). Equal passes. Behind fails. Ahead fails on main:
 #     that is the pin with no tag. Ahead passes only when
-#     GITHUB_EVENT_NAME is pull_request, because the tag does not exist
+#     GITHUB_EVENT_NAME is pull_request or merge_group (the merge queue runs
+#     the same check before the merge), because the tag does not exist
 #     until after the bump merges. An unreadable or absent
 #     package.json FAILS. A missing tag FAILS.
 #     There is no pending-release marker: a marker that carries a pass
@@ -263,7 +264,7 @@ else
           fail "mcp/package.json version is ${pkg}, behind newest postern-mcp-v* tag ${newest}"
         elif [ "$cmp" = 1 ] && [ "$pkg_s" = "$tag_s" ]; then
           note "mcp/package.json ${pkg} is not behind newest tag ${newest}"
-        elif [ "$cmp" = 1 ] && [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+        elif [ "$cmp" = 1 ] && { [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; }; then
           note "mcp/package.json ${pkg} is ahead of newest tag ${newest}; a pull request may land the bump before the tag"
         elif [ "$cmp" = 1 ]; then
           fail "mcp/package.json version is ${pkg}, ahead of newest postern-mcp-v* tag ${newest}"
