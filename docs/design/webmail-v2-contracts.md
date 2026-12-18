@@ -516,6 +516,9 @@ with three changes: (1) it reads the body field `password`, which is what the ro
 contract (`inbound/src/routes.ts`, `contracts/api-params.json`) has always declared,
 and keeps `secret` as an alias (both present and different is `400`); (2) it reads
 through the 4 KiB body cap; (3) a rotation ends the user's sessions like a reset does.
+A supplied password (or `secret`) passes the same policy as every other route; only the code
+differs for back-compat: shorter than 12 characters stays `400 E_VALIDATION_ERROR`, every other
+failure is `400 E_PASSWORD_POLICY`, field `password`. An omitted password is generated.
 New callers should use `/api/admin/users`, whose create never overwrites.
 `DELETE /api/admin/smtp-credentials/{username}` is an alias of the user DELETE.
 
