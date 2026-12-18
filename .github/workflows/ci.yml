@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 # Least privilege: every job here only checks out, typechecks, builds, and tests,
 # so the GITHUB_TOKEN needs nothing beyond reading the repo. Pinned at the top
