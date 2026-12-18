@@ -331,6 +331,34 @@ describe("#790 POST /api/admin/smtp-credentials (back-compat upsert)", () => {
     expect(row(raw)).toBeUndefined();
   });
 
+  it("refuses a password equal to the username, case-insensitively, and writes no row", async () => {
+    const { env, raw } = realEnv();
+    const res = await call(env, "POST", "/api/admin/smtp-credentials", {
+      token: ADMIN, body: { username: USER, password: USER.toUpperCase() },
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "E_PASSWORD_POLICY", field: "password" });
+    expect(row(raw)).toBeUndefined();
+  });
+
+  it("refuses a password over PASSWORD_MAX (257 chars) and writes no row", async () => {
+    const { env, raw } = realEnv();
+    const res = await call(env, "POST", "/api/admin/smtp-credentials", {
+      token: ADMIN, body: { username: USER, password: "a".repeat(257) },
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "E_PASSWORD_POLICY", field: "password" });
+    expect(row(raw)).toBeUndefined();
+  });
+
+  it("keeps E_VALIDATION_ERROR for a too-short value and writes no row", async () => {
+    const { env, raw } = realEnv();
+    const res = await call(env, "POST", "/api/admin/smtp-credentials", { token: ADMIN, body: { username: USER, password: "short" } });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "E_VALIDATION_ERROR", field: "password" });
+    expect(row(raw)).toBeUndefined();
+  });
+
   it("honors the `password` field the route contract declares", async () => {
     const { env } = realEnv();
     const res = await call(env, "POST", "/api/admin/smtp-credentials", { token: ADMIN, body: { username: USER, password: PASSWORD } });

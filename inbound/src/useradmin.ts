@@ -8,16 +8,15 @@
 // webmail sessions BEFORE the answer is sent (contract 1.10.3).
 
 import {
-  APP_PASSWORD_PREFIX,
   createUser,
   displayNameProblem,
   generateSecret,
   getUser,
   hashSecret,
-  isAppPasswordValue,
   listUsers,
   lookup,
   normalizeUsername,
+  PASSWORD_MIN,
   passwordProblem,
   remove,
   setPassword,
@@ -360,11 +359,14 @@ export async function handleCredentialUpsert(request: Request, env: Env): Promis
       throw new AdminError(400, "E_VALIDATION_ERROR", "give password or secret, not two different values", "password");
     }
     let chosen = password ?? secret ?? "";
-    if (chosen && chosen.length < 12) {
-      throw new AdminError(400, "E_VALIDATION_ERROR", "secret must be at least 12 characters", "password");
-    }
-    if (isAppPasswordValue(chosen)) {
-      throw new AdminError(400, "E_PASSWORD_POLICY", `password must not start with ${APP_PASSWORD_PREFIX}`, "password");
+    if (chosen) {
+      // One rulebook: passwordProblem. Only the code differs by rule, for back-compat: a too-short
+      // value keeps this route's historic E_VALIDATION_ERROR; every other failure is E_PASSWORD_POLICY.
+      const problem = passwordProblem(chosen, username);
+      if (problem) {
+        const code = chosen.length < PASSWORD_MIN ? "E_VALIDATION_ERROR" : "E_PASSWORD_POLICY";
+        throw new AdminError(400, code, problem, "password");
+      }
     }
     if (!chosen) chosen = generateSecret();
     await upsert(env, username, fromAddr, await hashSecret(chosen, env), now(), namedFrom !== undefined, teardown());
