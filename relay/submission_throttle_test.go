@@ -100,6 +100,26 @@ func TestSubmission_NativePasswordTypesHaveSeparateAccountLocks(t *testing.T) {
 	}
 }
 
+// #1070: the class prefix is a throttle detail. The login that feeds the send
+// idempotency key is the same for a main password and an app password.
+func TestSubmission_LoginIgnoresPasswordClass(t *testing.T) {
+	var logins []string
+	for _, pw := range []string{"main-password", "psa_app-password"} {
+		s := &submissionSession{
+			cfg:      Config{Submission: SubmissionCfg{Backend: "native"}},
+			auth:     &countingAuth{from: "alice@example.org"},
+			throttle: newAuthThrottle(ThrottleCfg{Enabled: true, MaxFailures: 1}, nil),
+		}
+		if err := s.authenticate(" Alice@Example.org ", pw); err != nil {
+			t.Fatalf("authenticate(%q): %v", pw, err)
+		}
+		logins = append(logins, s.login)
+	}
+	if logins[0] != "alice@example.org" || logins[1] != logins[0] {
+		t.Fatalf("logins = %q, want both %q", logins, "alice@example.org")
+	}
+}
+
 func TestSubmission_ThrottleInfraErrorDoesNotCount(t *testing.T) {
 	// An infra error (backend down) is NOT a password guess, so it must not advance
 	// the throttle -- an outage must never lock legitimate users out.

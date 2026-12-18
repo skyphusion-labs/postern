@@ -115,7 +115,8 @@ func (s *submissionSession) authenticate(username, password string) error {
 	// never reveals whether the account exists -- and we do NOT touch the backend,
 	// so a guess against a locked account costs the attacker nothing useful.
 	backend := s.cfg.Submission.Backend
-	account := canonicalThrottleKey(backend, username)
+	login := canonicalThrottleKey(backend, username)
+	account := login
 	if backend == "" || backend == "native" {
 		// Match the Worker's credential classes. Prefix both keys so a
 		// presented username cannot overlap the other class's key.
@@ -150,7 +151,9 @@ func (s *submissionSession) authenticate(username, password string) error {
 	s.throttle.success(account)
 	s.authed = true
 	s.boundFrom = identity
-	s.login = account
+	// The canonical login, never the class-prefixed throttle key: the send key
+	// (#993) must not depend on which credential type signed in (#1070).
+	s.login = login
 	if submissionDebug {
 		log.Printf("submission auth OK user_len=%d -> identity=%q", len(username), identity)
 	}
