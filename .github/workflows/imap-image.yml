@@ -17,12 +17,20 @@ name: imap-image
 # Production receiving is unaffected: that is CF Email Routing -> the inbound Worker, and it
 # never involved these images.
 #
-# ARTIFACT SMOKE (#543): `build` always loads the image into the runner docker and runs it
-# before the job can succeed, so a non-importing (or non-greeting) image cannot be
-# published. Source-level `gate` is necessary but not sufficient -- #539 shipped an image
-# whose main module could not be imported because nothing ever started the artifact. That
-# smoke is now the LAST gate in the workflow, so it matters more than it did when a roll job
-# sat behind it, not less.
+# ARTIFACT SMOKE (#543): `build` loads EACH platform image (linux/amd64, then linux/arm64
+# under QEMU) into the runner docker and runs both BEFORE anything is pushed, so a
+# non-importing (or non-greeting) image on either platform cannot be published. Source-level
+# `gate` is necessary but not sufficient -- #539 shipped an image whose main module could not
+# be imported because nothing ever started the artifact. The smoke is the last gate before the
+# push, so it matters more than it did when a roll job sat behind it, not less.
+#
+# MULTI-ARCH (#1079): the image is published for linux/amd64 AND linux/arm64 (so the IMAP door
+# can later run on an arm64 box). `load: true` works for ONE platform per build, so the smoke
+# builds are one per platform, then ONE multi-platform build-push (cache hits) publishes the
+# index. A multi-platform push reports the INDEX digest, but consumers verify provenance on the
+# per-platform IMAGE manifest (fleet-chezmoi verify-provenance.sh, fc#2796; ghcr-inspect.py,
+# fc#2941), so each platform manifest digest is read back from the pushed index and attested
+# on its own. fleet-chezmoi#2941 must merge before this does, or the next door bump fails closed.
 #
 # Triggers:
 #   - push to main that touches imap/** (or this workflow): rebuild on real changes,
@@ -41,7 +49,8 @@ name: imap-image
 #
 # Runner: GitHub-hosted ubuntu-latest. PUBLIC repo -> fork-safe hosted runner, per
 # the house CI policy (matches ci.yml / deploy.yml). The image is a slim Python base,
-# so no disk-reclaim step is needed (that is only for the large CUDA images).
+# so no disk-reclaim step is needed (that is only for the large CUDA images). The arm64
+# build and smoke run under QEMU on the amd64 runner (no arm64 runner is used).
 on:
   push:
     branches: [main]
@@ -137,86 +146,155 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=tag
 
+      # QEMU so the amd64 runner can build and RUN the linux/arm64 image for the smoke (#1079).
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build and push
-        id: push
+      # One load-only build per platform, for the smoke. load=true puts the single-platform
+      # image into the runner's docker so the smoke step can `docker run` it; it cannot hold
+      # a multi-platform result, hence one build each. Nothing is pushed here. Separate cache
+      # scopes so the two platforms do not overwrite each other's layers (#543).
+      - name: Build linux/amd64 (load, no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./imap
           file: ./imap/Dockerfile
-          # load=true puts the single-platform image into the runner's docker so
-          # the smoke step can `docker run` it. Compatible with push for one
-          # platform (linux/amd64). Without load, the artifact only exists in
-          # the buildx cache / GHCR and never starts on this runner (#543).
           load: true
-          push: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # The runtime target is x86_64; a single linux/amd64 image keeps the GHCR
-          # package and the short-SHA digest clean for digest pinning.
+          push: false
+          provenance: false
+          tags: postern-imap-smoke:amd64
           platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=imap-amd64
+          cache-to: type=gha,mode=max,scope=imap-amd64
 
-      # #1012: provenance for the pushed digest, so a consumer that pins by digest can
-      # check the digest was built by this workflow from a given commit:
-      #   gh attestation verify oci://${{ env.IMAGE }}@sha256:<digest> --repo skyphusion-labs/postern \
-      #     --signer-workflow skyphusion-labs/postern/.github/workflows/imap-image.yml --source-ref refs/tags/vX.Y.Z
-      # Same condition as the push. The attestation is stored in the registry beside the image.
-      - name: Attest build provenance
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Build linux/arm64 (load, no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
+          context: ./imap
+          file: ./imap/Dockerfile
+          load: true
+          push: false
+          provenance: false
+          tags: postern-imap-smoke:arm64
+          platforms: linux/arm64
+          cache-from: type=gha,scope=imap-arm64
+          cache-to: type=gha,mode=max,scope=imap-arm64
 
-      # #543: verify the ARTIFACT, not only the source tree. Import alone would
-      # have blocked the #539 outage (main module failed to import on 3.14). The
-      # greeting check is the stronger bind-and-answer proof with stub env, no
-      # credentials, no network to a real store.
-      - name: Artifact smoke
+      # #543: verify the ARTIFACT, not only the source tree, on BOTH platforms and BEFORE the
+      # push. Import alone would have blocked the #539 outage (main module failed to import
+      # on 3.14). The greeting check is the stronger bind-and-answer proof with stub env, no
+      # credentials, no network to a real store. arm64 runs under QEMU, so it gets a longer
+      # wait for the greeting.
+      - name: Artifact smoke (amd64 and arm64)
         run: |
           set -euo pipefail
-          # metadata-action type=sha,format=short tags with the first 7 of GITHUB_SHA.
-          tag="${GITHUB_SHA:0:7}"
-          image="${{ env.IMAGE }}:${tag}"
-          echo "smoke: image=${image}"
-
-          echo "smoke: import posternimap.server"
-          docker run --rm "$image" python -c "import posternimap.server"
-
           name="postern-imap-smoke-${GITHUB_SHA:0:7}"
           cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
 
-          # Plain IMAP on an unprivileged port; TLS paths unset. POSTERN_API_URL
-          # is required by config but is never contacted for the greeting.
-          docker run -d --name "$name" \
-            -e POSTERN_API_URL=http://127.0.0.1:9 \
-            -e POSTERN_IMAP_HOST=0.0.0.0 \
-            -e POSTERN_IMAP_PORT=1143 \
-            -p 127.0.0.1:1143:1143 \
-            "$image"
+          smoke() {
+            local arch="$1" tries="$2"
+            local image="postern-imap-smoke:${arch}"
+            echo "smoke[${arch}]: image=${image}"
+            test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$arch"
 
-          greeting=""
-          for _ in $(seq 1 30); do
-            if greeting=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1143; IFS= read -r line <&3; printf %s "$line"' 2>/dev/null); then
-              if printf '%s\n' "$greeting" | grep -qE '^\* OK'; then
-                echo "smoke: IMAP greeting ok: ${greeting}"
-                exit 0
+            echo "smoke[${arch}]: import posternimap.server"
+            docker run --rm --platform "linux/${arch}" "$image" python -c "import posternimap.server"
+
+            # Plain IMAP on an unprivileged port; TLS paths unset. POSTERN_API_URL
+            # is required by config but is never contacted for the greeting.
+            docker run -d --name "$name" --platform "linux/${arch}" \
+              -e POSTERN_API_URL=http://127.0.0.1:9 \
+              -e POSTERN_IMAP_HOST=0.0.0.0 \
+              -e POSTERN_IMAP_PORT=1143 \
+              -p 127.0.0.1:1143:1143 \
+              "$image"
+
+            local greeting=""
+            for _ in $(seq 1 "$tries"); do
+              if greeting=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1143; IFS= read -r line <&3; printf %s "$line"' 2>/dev/null); then
+                if grep -qE '^\* OK' <<< "$greeting"; then
+                  echo "smoke[${arch}]: IMAP greeting ok: ${greeting}"
+                  docker rm -f "$name" >/dev/null
+                  return 0
+                fi
               fi
-            fi
-            # Still starting, or crashed -- bail early if the container died.
-            if ! docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
-              echo "smoke: container exited before greeting" >&2
-              docker logs "$name" >&2 || true
-              exit 1
-            fi
-            sleep 0.5
-          done
-          echo "smoke: no IMAP * OK greeting from ${image}" >&2
-          docker logs "$name" >&2 || true
-          exit 1
+              # Still starting, or crashed -- bail early if the container died.
+              if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" != true ]; then
+                echo "smoke[${arch}]: container exited before greeting" >&2
+                docker logs "$name" >&2 || true
+                return 1
+              fi
+              sleep 0.5
+            done
+            echo "smoke[${arch}]: no IMAP * OK greeting from ${image}" >&2
+            docker logs "$name" >&2 || true
+            return 1
+          }
 
+          smoke amd64 30
+          smoke arm64 120
+
+      # The publish: ONE multi-platform build-push, only after both smokes passed. Layers come
+      # from the per-platform caches above, so this is mostly cache hits. Default provenance
+      # stays on, so each platform image gets its unknown/unknown attestation manifest in the
+      # index, which fleet-chezmoi ghcr-inspect.py requires (fc#2941).
+      - name: Build and push (linux/amd64, linux/arm64)
+        id: push
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./imap
+          file: ./imap/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          cache-from: |
+            type=gha,scope=imap-amd64
+            type=gha,scope=imap-arm64
+
+      # #1012, #1079: `steps.push.outputs.digest` is now the INDEX digest. Consumers verify
+      # provenance on the per-platform IMAGE manifest, so read both back from the pushed index
+      # and refuse anything but exactly one plain linux/amd64 and one plain linux/arm64 image.
+      - name: Read the per-platform image digests from the pushed index
+        id: platforms
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad index digest: ${INDEX_DIGEST}" >&2; exit 1; }
+          docker buildx imagetools inspect --raw "${IMAGE}@${INDEX_DIGEST}" > index.json
+          for arch in amd64 arm64; do
+            n=$(jq --arg a "$arch" '[.manifests[] | select(.platform.os=="linux" and .platform.architecture==$a and (.annotations == null))] | length' index.json)
+            [ "$n" = "1" ] || { echo "expected exactly one plain linux/${arch} image in the index, saw ${n}" >&2; exit 1; }
+            d=$(jq -r --arg a "$arch" '.manifests[] | select(.platform.os=="linux" and .platform.architecture==$a and (.annotations == null)) | .digest' index.json)
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad ${arch} digest: ${d}" >&2; exit 1; }
+            echo "${arch}=${d}" >> "$GITHUB_OUTPUT"
+            echo "index ${INDEX_DIGEST}: linux/${arch} image ${d}"
+          done
+
+      # #1012: provenance for each pushed per-platform image, so a consumer that pins by digest can
+      # check the digest was built by this workflow from a given commit:
+      #   gh attestation verify oci://${{ env.IMAGE }}@sha256:<platform digest> --repo skyphusion-labs/postern \
+      #     --signer-workflow skyphusion-labs/postern/.github/workflows/imap-image.yml --source-ref refs/tags/vX.Y.Z
+      # Same condition as the push. The attestation is stored in the registry beside the image.
+      - name: Attest build provenance (linux/amd64)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.platforms.outputs.amd64 }}
+          push-to-registry: true
+
+      - name: Attest build provenance (linux/arm64)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.platforms.outputs.arm64 }}
+          push-to-registry: true
