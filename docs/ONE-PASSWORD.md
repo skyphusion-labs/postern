@@ -75,8 +75,9 @@ made from that app password. Every mint and revoke is audited.
   transport token. The Worker fails closed: with `protocol` absent or unknown, no app
   password is accepted. At `/api/door/login` the protocol is always `imap`.
 - **Anyone can lock the app password key.** Five wrong `psa_` values for a username lock that
-  username's app password key at the Worker. The operator password reset clears the main-password
-  key only, not the app password key (#1059).
+  username's app password key at the Worker under the default settings. The operator can
+  clear both Worker account locks with `POST /api/admin/users/{username}/password`. Client
+  address limits and the door's in-memory limits still apply.
 - **A main password that starts with `psa_` cannot sign in at the doors (#1060).** The prefix alone
   routes the value to the app password check (`isAppPasswordValue`, `inbound/src/apppasswords.ts`;
   used at `inbound/src/api.ts` for `/api/smtp-auth` and `inbound/src/doorlogin.ts` for

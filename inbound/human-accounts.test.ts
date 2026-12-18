@@ -281,6 +281,24 @@ describe("#790 admin user management (both token)", () => {
     expect((await call(env, "POST", "/api/admin/users/nobody%40skyphusion.org/password", { token: ADMIN, body: {} })).status).toBe(404);
   });
 
+  it("operator password reset clears both account locks and keeps other locks", async () => {
+    const { env, raw } = realEnv();
+    await seed(raw);
+
+    const keys = [`a:${USER}`, `p:${USER}`, "p:bob", "i:192.0.2.10", "g:all"];
+    const addLock = raw.prepare(
+      "INSERT INTO webmail_auth_failures (scope_key, failures, window_start_at, last_failure_at, locked_until) VALUES (?, 5, ?, ?, ?)",
+    );
+    const now = new Date().toISOString();
+    const until = new Date(Date.now() + 60_000).toISOString();
+    for (const key of keys) addLock.run(key, now, now, until);
+
+    const reset = await call(env, "POST", `/api/admin/users/${encodeURIComponent(USER)}/password`, { token: ADMIN, body: {} });
+    expect(reset.status).toBe(200);
+    const remainingLocks = raw.prepare("SELECT scope_key FROM webmail_auth_failures ORDER BY scope_key").all();
+    expect(remainingLocks.map((lock) => lock.scope_key)).toEqual(["g:all", "i:192.0.2.10", "p:bob"]);
+  });
+
   it("delete ends the sessions and a second delete is 404", async () => {
     const { env, raw } = realEnv();
     await seed(raw);

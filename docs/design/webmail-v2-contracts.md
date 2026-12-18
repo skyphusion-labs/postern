@@ -503,8 +503,8 @@ The user object, in every answer that has one (it NEVER carries a hash or a pass
 
 - `PATCH` with `disabled: true` or a new `from` ends the user's sessions; enabling or a
   display-name change does not. An empty PATCH body is `400 E_FIELD_MISSING`.
-- A password reset also clears the user's ACCOUNT lockout row (`a:<username>`, 1.6.1),
-  so "I am locked out" has an operator fix. It never clears an IP row.
+- A password reset clears the user's two Worker account lockouts (`a:<username>` for the
+  main password and `p:<username>` for app passwords). Client address and global limits still apply.
 - Disabled is a soft state: the row stays, every door refuses it (`E_AUTH_FAILED` at
   sign-in, SMTP 535 at the relay), and enabling restores it with the same password.
 - The admin routes are NOT throttled: they need the `both` token and verify no password.
