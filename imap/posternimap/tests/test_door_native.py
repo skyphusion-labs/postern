@@ -1117,7 +1117,7 @@ class DoorLimitTest(trial_unittest.TestCase):
         self.worker.login_limit = True
         for _ in range(10):  # more than max_failures (3) and the global ceiling (5)
             yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), LoginLimited)
-        self.assertTrue(t.allow(LABEL), "the account was locked by its own login-limit answers")
+        self.assertTrue(t.allow("a:" + LABEL), "the account was locked by its own login-limit answers")
         self.assertEqual(t._global_count, 0, "login-limit answers fed the GLOBAL layer")
         self.worker.login_limit = False
         result = yield portal.login(self._creds(), None, imap4.IAccount)
@@ -1131,7 +1131,7 @@ class DoorLimitTest(trial_unittest.TestCase):
         self.worker.rate_limited = True
         for _ in range(3):
             yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), UnauthorizedLogin)
-        self.assertFalse(t.allow(LABEL))
+        self.assertFalse(t.allow("a:" + LABEL))
         # allow() still gates the backend call: a locked account never reaches the Worker
         seen = len(self.worker.seen)
         yield self.assertFailure(portal.login(self._creds(), None, imap4.IAccount), UnauthorizedLogin)
@@ -1159,7 +1159,7 @@ class DoorLimitTest(trial_unittest.TestCase):
         server.dataReceived(self._login_line())
         yield self._pause()
         self.assertIn(b"a1 NO [LIMIT]", transport.value())
-        self.assertTrue(t.allow(LABEL))
+        self.assertTrue(t.allow("a:" + LABEL))
         self.assertEqual(t._global_count, 0)
         server2, transport2 = self._server()
         server2.portal = self._portal(t)

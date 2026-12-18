@@ -648,6 +648,10 @@ def build_portal(
             # client IP, attached by PosternIMAP4Server.authenticateLogin), not the
             # username. Directory modes keep the per-account key.
             account = throttle_account(cfg.auth_mode, username, getattr(creds, "peer_host", None))
+            if cfg.auth_mode == "native":
+                # Match the Worker credential classes. Prefix both keys so a
+                # presented username cannot overlap the other class's key.
+                account = ("p:" if password.startswith("psa_") else "a:") + account
             # Locked out (per-account or global cooldown): return the SAME generic
             # failure as a wrong password and do NOT touch the backend (invariant 2:
             # a throttled response is byte-identical to a normal auth failure).

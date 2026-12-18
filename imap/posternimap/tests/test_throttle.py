@@ -174,6 +174,24 @@ class ThrottlePortalTest(trial_unittest.TestCase):
         self._login(portal, "joan", "bad")
         self.assertIn("ok", self._login(portal, "joan", "good"))
 
+    def test_native_password_types_have_separate_account_locks(self):
+        from posternimap.auth import build_portal
+
+        cfg = Config(api_url="https://x", auth_mode="native", service_token="svc")
+        for bad, good in (("bad", "psa_good"), ("psa_bad", "good")):
+            with self.subTest(bad=bad):
+                calls = []
+
+                def authenticate(username, password):
+                    calls.append(password)
+                    return password == good
+
+                portal = build_portal(cfg, authenticate=authenticate, throttle=_throttle(_Clock(), max_failures=1))
+                self.assertIn("err", self._login(portal, "joan", bad))
+                self.assertIn("ok", self._login(portal, " JOAN ", good))
+                self.assertIn("err", self._login(portal, "joan", bad))
+                self.assertEqual(calls, [bad, good])
+
     def test_backend_fault_does_not_count_toward_lockout(self):
         from posternimap.auth import AuthBackendError, build_portal
 
@@ -194,7 +212,7 @@ class ThrottlePortalTest(trial_unittest.TestCase):
             box = self._login(portal, "joan", f"pw{i}")
             self.assertIn("err", box)
         self.assertEqual(len(calls), 6)
-        self.assertNotIn("joan", throttle._accounts)
+        self.assertEqual(throttle._accounts, {})
         # The checker log.err's each backend fault by design; flush them so
         # trial does not count the expected logged errors as test failures.
         self.assertEqual(len(self.flushLoggedErrors(AuthBackendError)), 6)

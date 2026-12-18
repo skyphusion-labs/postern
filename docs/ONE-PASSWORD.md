@@ -41,7 +41,8 @@ session cookie and its CSRF token; a token is refused there.
 **Throttle.** App password attempts have their own throttle key, separate from the main password.
 A lock from wrong main-password guesses does not stop your clients. A wrong app password does not
 lock your main password. A good app password never clears the main-password failure count.
-This holds for the Worker lock only. See the throttle limits below.
+The Worker, the native IMAP door, and the native SMTP relay enforce this separation for
+account locks. Shared limits, such as the optional door-wide cooldown, still apply.
 
 **Revoke.** Settings, App passwords, Remove (one app password at a time); or the API
 (`DELETE /api/app-passwords/{id}`, `DELETE /api/app-passwords`). The operator lever is
@@ -73,11 +74,6 @@ made from that app password. Every mint and revoke is audited.
   can claim either. The field is for honest doors; it is not a defense against a stolen
   transport token. The Worker fails closed: with `protocol` absent or unknown, no app
   password is accepted. At `/api/door/login` the protocol is always `imap`.
-- **The door and relay locks use ONE account key (#1058).** The throttle above is true for the
-  Worker lock only. The IMAP door (`imap/posternimap/auth.py`, about lines 650 to 681) and the
-  relay (`relay/submission.go`, about lines 118 to 140) each keep an in-memory lock on one
-  account key. Five wrong passwords of any kind at a door lock that account at that door, and
-  app password sign-ins are refused there too until the lock ends.
 - **Anyone can lock the app password key.** Five wrong `psa_` values for a username lock that
   username's app password key at the Worker. The operator password reset clears the main-password
   key only, not the app password key (#1059).
