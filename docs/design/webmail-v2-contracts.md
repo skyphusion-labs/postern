@@ -395,6 +395,7 @@ borrowed domain (#615).
 
 - at least 12 characters, at most 256 (the upper cap bounds PBKDF2 input; the request
   body cap is 4 KiB on every route in this section)
+- does not start with `psa_`, the app password prefix
 - not equal to the username (case-insensitive)
 - on change: not equal to the current password
 

@@ -21,11 +21,10 @@
 
 import { AdminError, auditStatement, b64url, fail, generateId, json, readBody, runAudited, type AuditActor } from "./adminkit";
 import { sha256Hex } from "./sendidentity";
-import { normalizeUsername } from "./smtpcreds";
+import { APP_PASSWORD_PREFIX, isAppPasswordValue, normalizeUsername } from "./smtpcreds";
 import { checkPassword } from "./humantokens";
 import { clearFailures, gateAttempt, recordFailure, releaseAttempt, type AttemptKeys } from "./auththrottle";
 
-export const APP_PASSWORD_PREFIX = "psa_";
 export const APP_PASSWORD_TYPE = "app_password";
 /** Live app passwords one principal may hold. */
 export const MAX_LIVE_APP_PASSWORDS = 10;
@@ -42,11 +41,6 @@ const ID_RE = /^crd_[0-9a-f]{24}$/;
 const ITEM = /^\/api\/app-passwords\/([^/]+)$/;
 /** `last_used_at` is written at most this often (S6): sign-in volume is not write volume. */
 const USE_WRITE_THROTTLE_MS = 60 * 1000;
-
-/** A presented secret that claims to be an app password, by prefix only (S7). */
-export function isAppPasswordValue(value: string): boolean {
-  return value.startsWith(APP_PASSWORD_PREFIX);
-}
 
 /** The throttle keys of an app password attempt: its OWN account key, never `a:` (S1, M7). */
 export function appAttemptKeys(username: string, clientIp = ""): AttemptKeys {

@@ -79,11 +79,8 @@ made from that app password. Every mint and revoke is audited.
   clear both Worker account locks with `POST /api/admin/users/{username}/password`. Client
   address limits and the door's in-memory limits still apply.
 - **A main password that starts with `psa_` cannot sign in at the doors (#1060).** The prefix alone
-  routes the value to the app password check (`isAppPasswordValue`, `inbound/src/apppasswords.ts`;
-  used at `inbound/src/api.ts` for `/api/smtp-auth` and `inbound/src/doorlogin.ts` for
-  `/api/door/login`). It is never tried as a main password, and it counts against the app password
-  throttle key. Webmail sign-in is not affected. Choose a main password that does not start with `psa_`.
-  No check blocks you from setting one.
+  routes sign-in to the app password check. Postern refuses new main passwords with that prefix.
+  If an older main password starts with `psa_`, change it in webmail or ask the operator to reset it.
 
 ## Run the IMAP door in native mode with the door slot (recommended)
 

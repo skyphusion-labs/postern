@@ -18,6 +18,13 @@
 // Argon2 in WASM) is a separate design item.
 import { humanCredentialAgrees, mirrorHuman, recordReadMiss } from "./principalmirror";
 
+export const APP_PASSWORD_PREFIX = "psa_";
+
+/** The mail doors choose the app-password verifier by prefix. */
+export function isAppPasswordValue(value: string): boolean {
+  return value.startsWith(APP_PASSWORD_PREFIX);
+}
+
 export const RUNTIME_PBKDF2_MAX_ITERATIONS = 100_000;
 
 // THE TARGET (#828): PBKDF2-HMAC-SHA512 at the cap. At a FIXED iteration count, SHA-512
@@ -670,6 +677,7 @@ export function displayNameProblem(name: string): string | null {
 export function passwordProblem(password: string, username: string, current?: string): string | null {
   if (password.length < PASSWORD_MIN) return `password must be at least ${PASSWORD_MIN} characters`;
   if (password.length > PASSWORD_MAX) return `password must be at most ${PASSWORD_MAX} characters`;
+  if (isAppPasswordValue(password)) return `password must not start with ${APP_PASSWORD_PREFIX}`;
   if (password.toLowerCase() === normalizeUsername(username)) return "password must not be the username";
   if (current !== undefined && password === current) return "new password must differ from the current one";
   return null;
@@ -677,8 +685,12 @@ export function passwordProblem(password: string, username: string, current?: st
 
 /** Generate a high-entropy URL-safe secret for a freshly minted credential. */
 export function generateSecret(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return toB64Url(bytes);
+  const bytes = new Uint8Array(24);
+  let password: string;
+  do {
+    password = toB64Url(crypto.getRandomValues(bytes));
+  } while (isAppPasswordValue(password));
+  return password;
 }
 
 // --- byte helpers ---

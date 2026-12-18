@@ -13,14 +13,14 @@
 // /api/smtp-auth is untouched: it keeps its exact contract and mints nothing (T13).
 
 import { json, generateId, b64url, auditStatement, type AuditActor } from "./adminkit";
-import { authenticateAccount, normalizeUsername } from "./smtpcreds";
+import { authenticateAccount, isAppPasswordValue, normalizeUsername } from "./smtpcreds";
 import { attemptKeysFor, clearFailures, gateAttempt, recordFailure, releaseAttempt } from "./auththrottle";
 import { ensureHumanPrincipal } from "./principals";
 import { NATIVE_SESSION_CAPS } from "./caps";
 import { sha256Hex } from "./sendidentity";
 import { throttled, unavailable, webmailAuthBackend } from "./session";
 import { readBodyCapped, PayloadTooLargeError } from "./body";
-import { appAttemptKeys, appDoorLabel, authenticateAppPassword, isAppPasswordValue } from "./apppasswords";
+import { appAttemptKeys, appDoorLabel, authenticateAppPassword } from "./apppasswords";
 import { DOOR_ABSOLUTE_MS, DOOR_CREDENTIAL_PREFIX, DOOR_CREDENTIAL_TYPE, DOOR_IDLE_MS, DOOR_IN_USE_WINDOW_MS } from "./humancred";
 
 const DOOR_ACTOR: AuditActor = { kind: "service", id: "svc_door" };
