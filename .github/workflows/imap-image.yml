@@ -73,6 +73,7 @@ on:
     paths:
       - 'imap/**'
       - '.github/workflows/imap-image.yml'
+      - '.github/scripts/imap-smoke.sh'
     tags:
       - 'v*'
   workflow_dispatch: {}
