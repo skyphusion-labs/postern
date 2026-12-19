@@ -8,9 +8,20 @@
 # running container (stub env, no credentials, no network to a real store).
 set -euo pipefail
 
-image="${1:?usage: imap-smoke.sh <image reference> <amd64|arm64>}"
+image="${1-}"
 arch="${2:?usage: imap-smoke.sh <image reference> <amd64|arm64>}"
 [[ "$arch" =~ ^(amd64|arm64)$ ]] || { echo "smoke: bad architecture: ${arch}" >&2; exit 2; }
+
+# The image argument reaches `docker image inspect` and `docker run`, so it is refused here, before any
+# docker call, unless it is a plain image reference: [registry[:port]/]repo[:tag][@sha256:<64 hex>], with a
+# lowercase repo path as the OCI distribution grammar requires. A leading `-` would read as a docker flag.
+[ -n "$image" ] || { echo "smoke: empty image reference" >&2; exit 2; }
+case "$image" in -*) echo "smoke: image reference starts with '-': ${image}" >&2; exit 2 ;; esac
+comp='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
+host='[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?'
+tag='[A-Za-z0-9_][A-Za-z0-9._-]{0,127}'
+ref_re="^(${host}/)?${comp}(/${comp})*(:${tag})?(@sha256:[0-9a-f]{64})?\$"
+[[ "$image" =~ $ref_re ]] || { echo "smoke: not a plain image reference: ${image}" >&2; exit 2; }
 
 echo "smoke[${arch}]: image=${image}"
 got="$(docker image inspect -f '{{.Architecture}}' "$image")"
